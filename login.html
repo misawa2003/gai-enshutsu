@@ -62,11 +62,11 @@ if (h.get("error") || new URLSearchParams(location.search).get("error")) {
   history.replaceState(null, "", here);   // アドレス欄から合言葉を消す
   if (!ok) fail("ログインの確認に失敗しました。もう一度やり直してください。");
   else {
-    const url = base + "#token=" + h.get("access_token");
+    const url = base + "?token=" + h.get("access_token");   // スマホの配信アプリは # を壊すことがあるので ? で渡す
     document.getElementById("start").hidden = true;
     document.getElementById("done").hidden = false;
     document.getElementById("url").value = url;
-    document.getElementById("test").href = base + "?panel=1#token=" + h.get("access_token");
+    document.getElementById("test").href = base + "?panel=1&token=" + h.get("access_token");
     document.getElementById("copy").onclick = () => navigator.clipboard.writeText(url).then(
       () => document.getElementById("copy").textContent = "コピーしました");
   }

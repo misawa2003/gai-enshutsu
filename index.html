@@ -2,6 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>外配信演出</title>
 <!--
@@ -17,7 +18,7 @@
   アドレスの後ろに付けられるもの：
     ?panel=1        … テスト用のボタンを出す（配信には映さない画面で使う）
     &volume=60      … 全体の音の大きさ（%、初期値 60）
-    #token=…        … Twitch の合言葉（login.html が付ける）
+    ?token=…        … Twitch の合言葉（login.html が付ける。#token=… でもよい）
 -->
 <style>
 html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: rgba(0, 0, 0, 0); }
@@ -234,7 +235,7 @@ function onTwitch(ev) {
   }
 }
 
-const token = new URLSearchParams(location.hash.slice(1)).get("token");
+const token = new URLSearchParams(location.hash.slice(1)).get("token") || query.get("token");
 if (token) {
   twitchConnect({ clientId: TWITCH_CLIENT_ID, token, onEvent: onTwitch, onStatus: s => log("Twitch: " + s) });
 } else {
