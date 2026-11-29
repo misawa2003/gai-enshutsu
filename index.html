@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>外配信演出</title>
+<!--
+  外配信用の演出ページ。スマホの配信アプリ（Webウィジェット）や、カフェのPCの OBS（ブラウザソース）に重ねて使う。
+  家の配信では使わない（家は今まで通り OBS の Lua スクリプト＋Streamer.bot。両方入れると演出が2回出る）。
+
+  中身：
+    演出ごとのページ（演出/…）を見えない枠（iframe）に読み込んでおき、
+    きっかけが来たら「再生して」の合図を送り、同時に効果音を鳴らす。
+    きっかけは順番待ちの列に並び、前の演出の「待ち」が終わってから次が出る（Streamer.bot のキュー「演出」と同じ）。
+    重い演出（lazy）は、初めて使うときに読み込む（スマホの通信量を減らすため）。
+
+  アドレスの後ろに付けられるもの：
+    ?panel=1        … テスト用のボタンを出す（配信には映さない画面で使う）
+    &volume=60      … 全体の音の大きさ（%、初期値 60）
+    #token=…        … Twitch の合言葉（login.html が付ける）
+-->
+<style>
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: rgba(0, 0, 0, 0); }
+iframe.fx { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; border: 0; background: transparent;
+            pointer-events: none; visibility: hidden; }
+iframe.fx.on { visibility: visible; }
+/* オレカは縦長のページ（9:16）を、家の OBS と同じく画面の高さの 64%、中心 横11%・縦72% に置く */
+iframe.fx.oreca { width: 36vh; height: 64vh; left: max(0px, calc(11vw - 18vh)); top: min(calc(100vh - 64vh), calc(72vh - 32vh)); }
+#panel { position: fixed; left: 8px; bottom: 8px; z-index: 10; display: none; flex-wrap: wrap; gap: 6px;
+         max-width: calc(100vw - 16px); font: 13px "Yu Gothic UI", sans-serif; }
+#panel button { padding: 7px 10px; border: 0; border-radius: 6px; background: #1f6bff; color: #fff; cursor: pointer; }
+#panel .log { width: 100%; color: #fff; text-shadow: 0 0 3px #000, 0 0 3px #000; }
+</style>
+</head>
+<body>
+<div id="panel"><div class="log" id="log">テスト用ボタン</div></div>
+<script src="config.js"></script>
+<script src="twitch.js"></script>
+<script>
+"use strict";
+
+// ---------- 演出の一覧（家の OBS で今使っている設定に合わせてある） ----------
+// page：演出のページ　q：ページに渡す設定　text：ページに送る文字（同じページを文字ちがいで使うとき）
+// sound：効果音　vol：家の OBS の音量（%）　delay：効果音を鳴らすまでの秒
+// dur：見せておく秒　wait：次の演出までの待ち（秒、Streamer.bot と同じ）　lazy：初めて使うときに読み込む
+// cls：枠の置き方（oreca＝縦長を左下に）　redemption：引き換えた人とセリフをページに渡す
+const CUTIN = "演出/カットイン/演出.html", P3RE = "演出/P3Rイベント/演出.html", VIDEO = "演出/共通/動画.html";
+const P3RE_Q = { image: "素材/外配信/キャラ.png", face: "70.4 33.5 146", angle: "-21", mark: "！！", shadow: "88",
+                 place: "-37.5 8.5 38", textsize: "108", picture: "1" };
+const ORECA_Q = { image1: "素材/外配信/絵1.png", image2: "素材/外配信/絵2.png" };
+const EFFECTS = {
+  "フォロー": { page: CUTIN, q: { color: "blue", text: "フォローありがとう！" }, sound: "演出/カットイン/素材/カットイン_青.wav", vol: 3, dur: 2.5, wait: 3.0 },
+  "サブスク": { page: CUTIN, q: { color: "blue", text: "サブスクありがとう！" }, sound: "演出/カットイン/素材/カットイン_青.wav", vol: 3, dur: 2.5, wait: 3.0 },
+  "ナイスパ": { page: CUTIN, q: { color: "blue", text: "ナイスパ！" }, sound: "演出/カットイン/素材/カットイン_青.wav", vol: 3, dur: 2.5, wait: 3.0 },
+  "ACE CHANCE": { page: CUTIN, q: { color: "red" }, sound: "演出/カットイン/素材/カットイン_赤.wav", vol: 3, dur: 2.5, wait: 3.0 },
+  "パチンコ大当り": { page: "演出/パチンコ/演出.html", q: { result: "hit", style: "combo" }, sound: "演出/パチンコ/当たり.m4a",
+                     vol: 4, dur: 11.2, wait: 16.7, lazy: true },
+  "レイド": { page: "演出/P3R召喚/召喚.html", q: { text: "レイドありがとう！", mute: "1", image: "素材/外配信/キャラ.png",
+              eye: "48.5 34.1 97.7", angle: "1.5", body: "54.5 82 58", figure: "0" },
+              sound: "演出/P3R召喚/素材/召喚/ペルソナ召喚.wav", vol: 1, delay: 1.1, dur: 3.9, wait: 5.0, lazy: true },
+  "行ってら！": { page: P3RE, q: P3RE_Q, text: "行ってら！", sound: "演出/P3Rイベント/素材/効果音.wav", vol: 1, dur: 1.75, wait: 2.3 },
+  "りょ！": { page: P3RE, q: P3RE_Q, text: "りょ！", sound: "演出/P3Rイベント/素材/効果音.wav", vol: 1, dur: 1.75, wait: 2.3 },
+  "HI!": { page: P3RE, q: P3RE_Q, text: "HI!", sound: "演出/P3Rイベント/素材/効果音.wav", vol: 1, dur: 1.75, wait: 2.3 },
+  "論破": { page: "演出/論破/演出.html", q: { text: " ", chara: "178 14 0", place: "100 0 0" },
+            sound: "演出/論破/素材/外配信/それは違うよ.wav", vol: 3, dur: 2.1, wait: 2.6 },
+  "異議あり": { page: "演出/異議あり/演出.html", q: { bubble: "106 50 50", panel: "0" },
+               sound: "演出/異議あり/素材/異議あり.wav", vol: 3, dur: 3.0, wait: 3.5 },
+  "オレカ風カットイン": { page: "演出/オレカ/カットイン.html", q: ORECA_Q, cls: "oreca", redemption: "オレカ風カットイン", dur: 7.0, wait: 4.3 },
+  "コマンドルーレット": { page: "演出/オレカ/ルーレット.html", cls: "oreca", redemption: "コマンドルーレット", q: {
+      page1: "★→★★|★→★★|★→★★|ミス|★→★★|ほほえんでいる",
+      page2: "会心の一撃|★★→★★★|★★→★★★|★★→★★★|ガード|★★→★★★",
+      page3: "サブスクまってるね^^|★★★→★|サブスクまってるね^^|サブスクまってるね^^|★★★→★|サブスクまってるね^^" },
+    dur: 13.7, wait: 7.7 },
+  "戦闘メニュー": { page: "演出/戦闘メニュー/メニュー.html", q: { seconds: "4", place: "43 13 33",
+      m1: "GUN", s1: "銃を構える", m2: "ULTIMATE", s2: "ウルトを使う", m3: "なし", s3: "なし",
+      m4: "SKILL", s4: "スキルを使う", m5: "SHOOT", s5: "撃つ" }, dur: 4.0, wait: 4.0 },
+  "VINE BOOM": { sound: "演出/ミーム/VINEBOOM.wav", vol: 1, dur: 1.3, wait: 1.8 },
+  "anime wow": { sound: "演出/ミーム/WOW.wav", vol: 1, dur: 3.7, wait: 4.2 },
+  "rizz": { sound: "演出/ミーム/RIZZ.wav", vol: 1, dur: 1.9, wait: 2.4 },
+  "Directed by": { page: "演出/共通/DirectedBy.html", sound: "演出/ミーム/CREDITS.wav", vol: 1, dur: 10.1, wait: 11.6 },
+  "デスワイプ（画面全体）": { page: "演出/共通/デスワイプ.html", q: { variant: "all" }, sound: "演出/デスワイプ/BGM_画面全体.m4a",
+                            vol: 3, dur: 5.1, wait: 5.7 },
+  "デスワイプ（顔ドーン）": { page: "演出/共通/デスワイプ.html", q: { variant: "face" }, sound: "演出/デスワイプ/BGM_顔ドーン.m4a",
+                            vol: 3, dur: 6.1, wait: 6.7 },
+  "WASTED": { page: VIDEO, q: { src: "../WASTED/WASTED_stack.mp4", key: "stack", fit: "cover" }, sound: "演出/WASTED/WASTED.m4a",
+              vol: 3, dur: 10.0, wait: 10.5, lazy: true },
+  "GAME OVER": { page: VIDEO, q: { src: "../GAMEOVER/GAMEOVER.mp4", key: "none", fit: "cover" }, sound: "演出/GAMEOVER/GAMEOVER.m4a",
+                 vol: 3, dur: 13.4, wait: 13.9, lazy: true },
+  "ガリレオ": { page: VIDEO, q: { src: "../ガリレオ/数式_stack.mp4", key: "stack", fit: "cover" }, sound: "演出/ガリレオ/BGM.m4a",
+               vol: 1, dur: 6.0, wait: 6.5, lazy: true },
+  "ToBeContinued": { page: VIDEO, q: { src: "../ToBeContinued/ToBeContinued_stack.mp4", key: "stack", box: "0 2 46",
+                     tint: "rgba(112,66,20,0.3)", tintAt: "3.6", hold: "2" }, sound: "演出/ToBeContinued/ToBeContinued.m4a",
+                     vol: 3, dur: 12.2, wait: 12.2, lazy: true },
+  "なでなで": { page: "演出/共通/なでなで.html", dur: 4.2, wait: 4.4 },
+};
+
+const query = new URLSearchParams(location.search);
+const VOLUME = Math.min(Math.max(Number(query.get("volume") || 60), 0), 100) / 100;
+
+// ---------- 枠（同じページ・同じ設定なら1つを使い回す）と音 ----------
+const frames = {};   // ページのアドレス → { el, ready（読み込み済みの約束）, hideTimer }
+const sounds = {};
+
+function urlOf(fx) { return fx.page + (fx.q ? "?" + new URLSearchParams(fx.q) : ""); }
+
+function frameOf(fx) {
+  const url = urlOf(fx);
+  if (!frames[url]) {
+    const el = document.createElement("iframe");
+    el.className = "fx" + (fx.cls ? " " + fx.cls : "");
+    el.setAttribute("allowtransparency", "true");
+    el.allow = "autoplay";
+    // ページは読み込み後 約0.3秒で準備するので、少し待ってから「読み込み済み」とする
+    const ready = new Promise(done => el.addEventListener("load", () => setTimeout(done, 500), { once: true }));
+    el.src = url;
+    document.body.appendChild(el);
+    frames[url] = { el, ready, hideTimer: 0 };
+  }
+  return frames[url];
+}
+
+function soundOf(fx) {
+  if (!fx.sound) return null;
+  if (!sounds[fx.sound]) {
+    const a = new Audio(fx.sound);
+    a.preload = fx.lazy ? "none" : "auto";
+    sounds[fx.sound] = a;
+  }
+  return sounds[fx.sound];
+}
+
+// 軽い演出は先に読み込んでおく
+for (const fx of Object.values(EFFECTS)) {
+  if (fx.lazy) continue;
+  if (fx.page) frameOf(fx);
+  soundOf(fx);
+}
+
+// ---------- 順番待ち ----------
+const queue = [];
+let busy = false;
+
+function request(name, ev = {}) {
+  if (!EFFECTS[name]) { log("知らない演出: " + name); return; }
+  queue.push({ name, ev });
+  log("受付: " + name + (queue.length > 1 ? "（待ち " + queue.length + "）" : ""));
+  next();
+}
+
+async function next() {
+  if (busy || queue.length === 0) return;
+  busy = true;
+  const { name, ev } = queue.shift();
+  const fx = EFFECTS[name];
+  try {
+    const f = fx.page ? frameOf(fx) : null;
+    const a = soundOf(fx);
+    if (f) {
+      // まだ読み込み中なら、終わるまで待つ（最大8秒）
+      await Promise.race([f.ready, new Promise(r => setTimeout(r, 8000))]);
+      const msg = { type: "play" };
+      if (fx.text) msg.text = fx.text;
+      if (fx.redemption) msg.redemption = { title: fx.redemption, name: ev.user || "", input: ev.input || "" };
+      clearTimeout(f.hideTimer);
+      f.el.classList.add("on");
+      f.el.contentWindow.postMessage(msg, "*");
+      f.hideTimer = setTimeout(() => f.el.classList.remove("on"), fx.dur * 1000 + 300);
+    }
+    if (a) {
+      a.volume = Math.min(1, (fx.vol || 3) / 4 * VOLUME);
+      a.currentTime = 0;
+      setTimeout(() => a.play().catch(e => log("音が出せません（画面を1回タップしてください）: " + e.name)),
+                 (fx.delay || 0) * 1000);
+    }
+    log("再生: " + name);
+  } catch (e) { console.error(e); log("エラー: " + name + " " + e.message); }
+  setTimeout(() => { busy = false; next(); }, fx.wait * 1000);
+}
+
+// ---------- テスト用ボタン ----------
+const panel = document.getElementById("panel");
+function log(s) { document.getElementById("log").textContent = s; console.log(s); }
+if (query.get("panel") === "1") {
+  panel.style.display = "flex";
+  for (const name of Object.keys(EFFECTS)) {
+    const b = document.createElement("button");
+    b.textContent = name;
+    b.onclick = () => request(name, { user: "テスト", input: "テストのセリフだよ！" });
+    panel.appendChild(b);
+  }
+}
+
+// ---------- Twitch のきっかけ → 演出（家の Streamer.bot と同じ割り当て） ----------
+// チャンネルポイントの引き換えの名前 → 演出の名前
+const REWARDS = {
+  "論破": "論破", "異議あり！": "異議あり", "覚醒 ACE CHANCE": "ACE CHANCE",
+  "デスワイプ（画面全体）": "デスワイプ（画面全体）", "デスワイプ（顔ドーン）": "デスワイプ（顔ドーン）",
+  "ROM専！": "りょ！", "広告中": "りょ！", "Hi": "HI!",
+  "WASTED": "WASTED", "GAME OVER": "GAME OVER", "ガリレオ": "ガリレオ",
+  "VINE BOOM": "VINE BOOM", "anime wow": "anime wow", "rizz": "rizz", "Directed by": "Directed by",
+  "オレカ風カットイン": "オレカ風カットイン", "コマンドルーレット": "コマンドルーレット", "なでなで": "なでなで",
+};
+
+function onTwitch(ev) {
+  switch (ev.kind) {
+    case "follow": return request("フォロー", ev);
+    case "sub": return request("サブスク", ev);
+    case "cheer": return request(ev.bits >= 1000 ? "パチンコ大当り" : "ナイスパ", ev);
+    case "raid": return request("レイド", ev);
+    case "reward": if (REWARDS[ev.title]) request(REWARDS[ev.title], ev); return;
+    case "chat": {
+      // 自分（とモデレーター）が「!fx 演出の名前」と打つと出る。名前は最初の数文字でもよい（例 !fx vine）
+      const m = ev.text.trim().match(/^!fx(?:\s+(.+))?$/i);
+      if (!m || !(ev.isBroadcaster || (ALLOW_MODS_COMMAND && ev.isMod))) return;
+      if (!m[1]) return log("演出: " + Object.keys(EFFECTS).join(" / "));
+      const want = m[1].trim().toLowerCase();
+      const name = Object.keys(EFFECTS).find(n => n.toLowerCase() === want)
+                || Object.keys(EFFECTS).find(n => n.toLowerCase().startsWith(want));
+      return name ? request(name, ev) : log("知らない演出: " + m[1]);
+    }
+  }
+}
+
+const token = new URLSearchParams(location.hash.slice(1)).get("token");
+if (token) {
+  twitchConnect({ clientId: TWITCH_CLIENT_ID, token, onEvent: onTwitch, onStatus: s => log("Twitch: " + s) });
+} else {
+  log("Twitch: ログインしていません（テスト用ボタンだけ使えます）");
+}
+
+window.gaiRequest = request;
+window.gaiTwitch = onTwitch;   // 確かめ用
+</script>
+</body>
+</html>

@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>P3R風召喚</title>
+<!--
+  P3R召喚.lua が OBS の中で読み込むページ。背景は透明。約2.8秒（音の長さ）で終わる。
+  重ねる順（下から）：紺の暗がり → 帯（帯.js、目元が映って割れる） → 下の光 → 水色のしぶきと全身の立ち絵
+                      → 「カッ」（配布素材のコマ） → 自分の文字
+  音（ペルソナ召喚.wav）はこのページが鳴らす。絵と音が必ず同時に始まるようにするため。
+
+  設定は OBS が足す CSS（--p3r-…）で受け取る:
+    --p3r-image  使う絵の場所（帯の目元と全身の両方に使う）
+    --p3r-eye    "横 縦 幅"（%）… 帯に出す目元の位置と幅（帯.js を見てください）
+    --p3r-angle  帯の絵を回す角度（度）
+    --p3r-body   "横 足元 高さ"（%）… 全身の絵の置き方。横のまん中・足元の高さ・絵の高さを、画面に対する%で
+    --p3r-sound  音の場所
+    --p3r-figure "1" なら全身の立ち絵と、そのまわりの青い光（足元のしぶき・輪・しずく・映りこみ・画面の下の光・
+                 文字の水色の光）を出す。"0" なら全部出さず、文字は白と紺のふちだけにする
+  出す文字は、押したボタンに合わせて P3R召喚.lua が「召喚の文字.txt」に書き、ページが始まるときに読む。
+  （文字を CSS で渡すと、ボタンのたびにページが読み直しになって遅れるため）
+
+  確認用に、アドレスの後ろへ次を付けて開ける:
+    ?t=0.8        … 0.8秒のコマで止めて描く（動かない）
+    ?autoplay=1   … すぐに再生（&mute=1 で音なし）
+    ?bg=1         … 確かめ用の背景をつける
+    text= image= eye= angle= body= figure= で設定も変えられる
+-->
+<style>
+@font-face { font-family: "Dela"; src: url("素材/召喚/DelaGothicOne-Regular.ttf"); }
+html, body { margin: 0; overflow: hidden; background: rgba(0, 0, 0, 0); }
+body.bg { background: url("検証/確かめ用の背景.png") center / cover; }
+canvas { display: block; position: absolute; left: 0; top: 0; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+<script src="帯.js"></script>
+<script>
+const SUMMON_DURATION = 2.8;       // 撃ったあとの長さ（音の長さ 2.78秒に合わせる）
+// ---- 試作：はじめに真ん中へアバターが出て、頭に銃を当てて撃つ ----
+const SHOT = 1.1;                  // 撃つ瞬間（秒）。ここから音と、今までの召喚の場面が始まる
+const TOTAL = SHOT + SUMMON_DURATION;
+// 真ん中に出すアバター：Kling で作った動画のコマ（Klingの動画を取りこむ.py が作る）
+const AVATAR_DIR = "素材/Kling/";
+const AVATAR_SCALE = 0.62;         // コマを何倍で出すか（大きいほど寄って映る。1 より小さいと元の動画より細かく映る）
+const HEAD_IN = [280, 70];         // コマの中の頭のまん中（ピクセル）
+const FEET_IN = [272, 700];        // コマの中の足元（ピクセル）。撃ったあと、ここに水色のしぶきを出す
+const TEMPLE_IN = [232, 88];       // コマの中の、指をこめかみに当てている所（ピクセル）
+const SHOW_GUN = false;            // 銃を描くか（なしにして、指をこめかみに当てるポーズだけにした）
+const GUN_ANGLE = -0.35;          // 銃の向き（ラジアン。少し右上向き。にぎりが手の所に来る角度）
+const GUN_SIZE = 0.72;             // 銃の大きさ
+const HEAD_AT = [960, 500];        // 頭のまん中を画面のどこに置くか（帯の目元と同じくらいの高さ）
+const TEMPLE_R = 50 * AVATAR_SCALE; // 頭のまん中から、光が抜ける所までの横の距離
+const SHOT_FX = 0.6;               // 撃った所の光・輪・かけらの大きさ（アバターを小さくしたぶん小さく）
+const FADE_OUT = 0.35;             // 最後の何秒で消えていくか
+const BODY_DEFAULT = [47, 82, 58]; // 全身の絵：横のまん中・足元の高さ・絵の高さ（画面に対する%）
+const FIGURE_DEFAULT = "0";        // 全身の立ち絵を出すか（"1" 出す／"0" 出さない）
+const SOUND_DEFAULT = "素材/召喚/ペルソナ召喚.wav";
+const TEXT_FILE = "召喚の文字.txt";
+const DIM = [0, 6, 40];            // 画面を暗くする紺
+const TEXT_Y = 1020;               // 文字の下の線の高さ（ピクセル）
+
+// ---------- 設定 ----------
+
+function readSummonSettings() {
+  const body = pickSetting("body", "--p3r-body", "").split(/\s+/).map(Number);
+  return Object.assign(readSettings(), {
+    body: body.length === 3 && body.every(n => isFinite(n)) && body[2] > 0 ? body : BODY_DEFAULT,
+    sound: pickSetting("sound", "--p3r-sound", SOUND_DEFAULT),
+    figure: pickSetting("figure", "--p3r-figure", FIGURE_DEFAULT) === "1",
+  });
+}
+
+// 出す文字：アドレスの text= か、P3R召喚.lua が書いたファイル。読めなければ文字なし
+async function readText() {
+  const q = new URLSearchParams(location.search).get("text");
+  if (q !== null) return q;
+  try {
+    const answer = await Promise.race([
+      fetch(`${TEXT_FILE}?${Date.now()}`, { cache: "no-store" }).then(r => r.ok ? r.text() : ""),
+      new Promise(done => setTimeout(() => done(""), 400)),
+    ]);
+    return answer.replace(/^﻿/, "").trim();
+  } catch (e) {
+    return "";
+  }
+}
+
+// ---------- 「カッ」のコマ ----------
+
+let kat = null;   // { x, y, w, h, fps, images }
+const katReady = fetch("素材/召喚/カッ.json").then(r => r.json()).then(async info => {
+  const images = await Promise.all([...Array(info.frames).keys()].map(i => loadImage(`素材/召喚/カッ_${pad2(i)}.png`)));
+  kat = Object.assign(info, { images });
+}).catch(e => console.error("カッ を読めない: " + e));
+
+let sound = null, soundSrc = "";
+function prepareSound(src) {
+  if (src === soundSrc) return;
+  soundSrc = src;
+  sound = new Audio(src);
+  sound.preload = "auto";
+}
+
+// ---------- 動き ----------
+
+const clamp01 = x => Math.min(1, Math.max(0, x));
+const easeOut = x => 1 - Math.pow(1 - clamp01(x), 3);
+// 全体の濃さ（はじめにすっと出て、最後に消えていく）
+const overall = t => clamp01(t / 0.12) * clamp01((SUMMON_DURATION - t) / FADE_OUT);
+
+// ---------- 1コマを描く ----------
+
+function drawDim(ctx, t) {
+  ctx.fillStyle = rgba(DIM, 0.6 * overall(t));
+  ctx.fillRect(0, 0, DESIGN_W, DESIGN_H);
+}
+
+// 画面の下に広がる光（配布素材の「フレア」の代わり）
+function drawFloorLight(ctx, t) {
+  const a = overall(t) * (0.75 + 0.25 * Math.sin(t * 9));
+  ctx.save();
+  ctx.globalCompositeOperation = "screen";
+  const g = ctx.createRadialGradient(DESIGN_W / 2, DESIGN_H + 60, 0, DESIGN_W / 2, DESIGN_H + 60, 900);
+  g.addColorStop(0, rgba(LIGHT, 0.55 * a));
+  g.addColorStop(1, rgba(LIGHT, 0));
+  ctx.fillStyle = g;
+  ctx.fillRect(0, DESIGN_H - 500, DESIGN_W, 500);
+  const line = ctx.createLinearGradient(0, 0, DESIGN_W, 0);
+  line.addColorStop(0, "rgba(255, 255, 255, 0)");
+  line.addColorStop(0.5, `rgba(255, 255, 255, ${0.8 * a})`);
+  line.addColorStop(1, "rgba(255, 255, 255, 0)");
+  ctx.fillStyle = line;
+  ctx.fillRect(0, DESIGN_H - 120, DESIGN_W, 3);
+  ctx.restore();
+}
+
+// 全身の絵の置き場所（t 秒目）。はじめは大きく映って、すっと引く
+function bodyBox(s, t) {
+  const [bx, feet, bh] = s.body;
+  const zoom = 1 + 0.75 * (1 - easeOut(t / 0.16));
+  const h = DESIGN_H * bh / 100 * zoom;
+  const w = picture ? h * picture.width / picture.height : 0;
+  const cx = DESIGN_W * bx / 100, fy = DESIGN_H * feet / 100 + (zoom - 1) * 260;
+  return { x: cx - w / 2, y: fy - h, w, h, cx, fy };
+}
+
+// 水色のしぶき：足元の輪のまわりから、炎のように立ちのぼる。front=true は手前の半分
+const SPLASH = (() => {
+  const r = random(11);
+  return [...Array(26)].map((_, k) => ({ a: (k / 26) * Math.PI * 2 + r() * 0.2, h: 0.5 + r() * 0.7,
+                                         w: 0.7 + r() * 0.6, speed: 5 + r() * 5, phase: r() * 6.28 }));
+})();
+const DROPS = (() => {
+  const r = random(17);
+  return [...Array(40)].map(() => ({ a: r() * Math.PI * 2, up: 260 + r() * 420, side: (r() - 0.5) * 520,
+                                     start: r() * 0.9, size: 3 + r() * 6 }));
+})();
+
+function drawSplash(ctx, box, t, front) {
+  const a = overall(t);
+  const rx = box.h * 0.26, ry = box.h * 0.055;
+  ctx.save();
+  ctx.globalCompositeOperation = "screen";
+  for (const sp of SPLASH) {
+    const sin = Math.sin(sp.a);
+    if ((sin > 0) !== front) continue;
+    const bx = box.cx + Math.cos(sp.a) * rx, by = box.fy + sin * ry;
+    const height = box.h * 0.22 * sp.h * (0.75 + 0.35 * Math.sin(t * sp.speed + sp.phase)) * easeOut(t / 0.25);
+    const half = 16 * sp.w * box.h / 650;
+    const lean = Math.cos(sp.a) * height * 0.35;
+    const g = ctx.createLinearGradient(bx, by, bx, by - height);
+    g.addColorStop(0, rgba(AQUA, 0.95 * a));
+    g.addColorStop(0.6, rgba(LIGHT, 0.55 * a));
+    g.addColorStop(1, rgba(LIGHT, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(bx - half, by);
+    ctx.quadraticCurveTo(bx - half * 0.6 + lean * 0.4, by - height * 0.5, bx + lean, by - height);
+    ctx.quadraticCurveTo(bx + half * 0.6 + lean * 0.4, by - height * 0.5, bx + half, by);
+    ctx.closePath();
+    ctx.fill();
+  }
+  if (front) {
+    // 足元の光る輪
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = rgba(AQUA, 0.9 * a);
+    ctx.shadowColor = rgba(AQUA, a);
+    ctx.shadowBlur = 30;
+    ctx.beginPath();
+    ctx.ellipse(box.cx, box.fy, rx, ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    // 飛び散るしずく
+    for (const d of DROPS) {
+      const life = (t - d.start) / 0.9;
+      if (life < 0 || life > 1) continue;
+      const x = box.cx + d.side * life * box.h / 650;
+      const y = box.fy - (d.up * life - 520 * life * life) * box.h / 650;
+      ctx.fillStyle = rgba(AQUA, 0.9 * a * (1 - life));
+      ctx.beginPath(); ctx.arc(x, y, d.size, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawBody(ctx, s, t) {
+  if (!picture) return;
+  const box = bodyBox(s, t);
+  const a = overall(t);
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  // 足元の下に、うすく映りこむ影（水面）
+  ctx.globalAlpha = 0.22 * a;
+  ctx.save();
+  ctx.translate(0, box.fy * 2);
+  ctx.scale(1, -0.5);
+  ctx.translate(0, box.fy);
+  ctx.drawImage(picture, box.x, box.y, box.w, box.h);
+  ctx.restore();
+  // 後ろの光
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = "screen";
+  const glow = ctx.createRadialGradient(box.cx, box.fy - box.h * 0.45, 0, box.cx, box.fy - box.h * 0.45, box.h * 0.6);
+  glow.addColorStop(0, rgba(LIGHT, 0.35 * a));
+  glow.addColorStop(1, rgba(LIGHT, 0));
+  ctx.fillStyle = glow;
+  ctx.fillRect(box.cx - box.h, box.fy - box.h * 1.1, box.h * 2, box.h * 1.3);
+  ctx.globalCompositeOperation = "source-over";
+  ctx.restore();
+  drawSplash(ctx, box, t, false);
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  // 水色のふちどり（絵のうしろに、少し大きめの光）
+  ctx.shadowColor = rgba(AQUA, 0.9);
+  ctx.shadowBlur = 24;
+  ctx.drawImage(picture, box.x, box.y, box.w, box.h);
+  ctx.restore();
+  drawSplash(ctx, box, t, true);
+}
+
+// ---------- 試作：撃つ場面 ----------
+
+let avatar = null;   // { fps, frames, images }
+const avatarReady = fetch(AVATAR_DIR + "コマ.json").then(r => r.json()).then(async info => {
+  const images = await Promise.all([...Array(info.frames).keys()].map(i => loadImage(`${AVATAR_DIR}コマ/${pad2(i)}.png`)));
+  // 一度小さく描いておく。OBS で最初に発動したとき、絵の準備で光が音より遅れる（約0.2秒）のを防ぐため
+  const warm = document.createElement("canvas").getContext("2d");
+  for (const img of images) if (img) warm.drawImage(img, 0, 0, 1, 1);
+  avatar = Object.assign(info, { images });
+}).catch(e => console.error("アバターのコマを読めない: " + e));
+
+// アバターと銃に共通の置き方：コマの中の座標で描けるようにする
+function avatarPlace(ctx, t) {
+  const enter = easeOut(t / 0.4);
+  const ts = t - SHOT;
+  const kick = ts > 0 ? Math.exp(-ts * 9) * Math.sin(Math.min(ts * 30, Math.PI)) : 0;  // 頭がはじかれる
+  const s = AVATAR_SCALE * (1.06 - 0.06 * enter);
+  const k = AVATAR_SCALE / 3;               // 動きの大きさを、映す大きさに合わせる
+  const hx = HEAD_AT[0], hy = HEAD_AT[1] + (1 - enter) * 70 * k;
+  ctx.translate(hx, hy + 300 * k);          // 首のあたりを中心に、少し回す
+  ctx.rotate(0.04 * kick);
+  ctx.translate(-hx + 18 * k * kick, -(hy + 300 * k));
+  ctx.translate(hx, hy);
+  ctx.scale(s, s);
+  ctx.translate(-HEAD_IN[0], -HEAD_IN[1]);
+}
+
+function avatarAlpha(t) {
+  return clamp01(t / 0.2) * clamp01((TOTAL - t) / FADE_OUT);   // 撃ったあとも帯の前に立ち続ける
+}
+
+// 足元の場所（画面のピクセル）。しぶきを出すのに使う
+function avatarFeet() {
+  const h = (FEET_IN[1] - HEAD_IN[1]) * AVATAR_SCALE;
+  return { cx: HEAD_AT[0] + (FEET_IN[0] - HEAD_IN[0]) * AVATAR_SCALE, fy: HEAD_AT[1] + h, h: h * 1.6 };
+}
+// 撃った瞬間からのゆれ
+function shake(t) {
+  const ts = t - SHOT;
+  if (ts < 0 || ts > 0.35) return [0, 0];
+  const k = 1 - ts / 0.35;
+  return [Math.sin(ts * 95) * 16 * k, Math.cos(ts * 77) * 10 * k];
+}
+
+function drawAvatar(ctx, t) {
+  if (!avatar) return;
+  const a = avatarAlpha(t);
+  if (a <= 0) return;
+  const img = avatar.images[Math.min(Math.floor(t * avatar.fps), avatar.frames - 1)];   // 最後のコマで止まる
+  if (!img) return;
+  ctx.save();
+  ctx.globalAlpha = a;
+  avatarPlace(ctx, t);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.shadowColor = rgba(AQUA, 0.85);
+  ctx.shadowBlur = 9;
+  ctx.drawImage(img, 0, 0);
+  ctx.restore();
+}
+
+// 銃（オリジナルの形）。原点が銃口、銃は左へのびる
+function gunPath(ctx) {
+  ctx.beginPath();
+  ctx.moveTo(0, -18); ctx.lineTo(-210, -24); ctx.quadraticCurveTo(-232, -22, -234, -4);
+  ctx.lineTo(-230, 14); ctx.lineTo(-196, 18);
+  ctx.lineTo(-218, 120); ctx.quadraticCurveTo(-214, 134, -196, 134);     // にぎり
+  ctx.lineTo(-160, 134); ctx.quadraticCurveTo(-148, 132, -146, 118);
+  ctx.lineTo(-130, 30);  ctx.lineTo(-96, 30);
+  ctx.quadraticCurveTo(-92, 58, -118, 62);  ctx.lineTo(-124, 50);          // 引き金のまわり
+  ctx.quadraticCurveTo(-104, 46, -108, 30);
+  ctx.lineTo(-20, 24); ctx.lineTo(0, 14);
+  ctx.closePath();
+}
+function drawGun(ctx, t) {
+  const a = avatarAlpha(t);
+  if (a <= 0) return;
+  // 手がこめかみに着いたころ（0.6秒）に、手の中へすっと現れる
+  const show = easeOut((t - 0.6) / 0.15);
+  if (show <= 0) return;
+  const ts = t - SHOT;
+  const recoil = ts > 0 ? Math.exp(-ts * 7) * Math.min(1, ts * 40) : 0;
+  ctx.save();
+  ctx.globalAlpha = a * show;
+  avatarPlace(ctx, t);
+  ctx.translate(TEMPLE_IN[0] - 6 * recoil, TEMPLE_IN[1] + 4 * recoil);
+  ctx.rotate(GUN_ANGLE - 0.3 * recoil);
+  ctx.scale(GUN_SIZE * 0.3 * (1.15 - 0.15 * show), GUN_SIZE * 0.3 * (1.15 - 0.15 * show));
+  gunPath(ctx);
+  const g = ctx.createLinearGradient(0, -24, 0, 134);
+  g.addColorStop(0, "#ffffff"); g.addColorStop(0.35, "#cfd8ea"); g.addColorStop(1, "#7f8fb2");
+  ctx.fillStyle = g;
+  ctx.shadowColor = rgba(AQUA, 0.8); ctx.shadowBlur = 18;
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.lineWidth = 5; ctx.lineJoin = "round"; ctx.strokeStyle = "rgb(8, 20, 90)";
+  ctx.stroke();
+  ctx.strokeStyle = rgba(AQUA, 0.95); ctx.lineWidth = 4;       // 水色の線
+  ctx.beginPath(); ctx.moveTo(-14, -4); ctx.lineTo(-200, -8); ctx.stroke();
+  ctx.restore();
+}
+
+// 頭のうしろから、ガラスのような水色のかけらが割れて噴き出す
+const SHARDS = (() => {
+  const r = random(29);
+  return [...Array(46)].map(() => {
+    const spread = r() < 0.75 ? (r() - 0.5) * 1.5 : (r() - 0.5) * 5.5;   // ほとんどは右へ、少しは全方向へ
+    const n = 3 + Math.floor(r() * 2);
+    const pts = [...Array(n)].map((_, k) => {
+      const ang = (k / n) * Math.PI * 2 + r() * 0.8;
+      return [Math.cos(ang) * (0.5 + r() * 0.5), Math.sin(ang) * (0.5 + r() * 0.5)];
+    });
+    return { dir: spread, speed: 700 + r() * 1700, size: 18 + r() * 60, spin: (r() - 0.5) * 18,
+             rot: r() * 6.28, life: 0.55 + r() * 0.5, pts };
+  });
+})();
+
+function drawShot(ctx, t) {
+  const ts = t - SHOT;
+  if (ts < 0 || ts > 1.2) return;
+  const ex = HEAD_AT[0] + TEMPLE_R, ey = HEAD_AT[1] + 10 * AVATAR_SCALE / 3;
+  ctx.save();
+  ctx.globalCompositeOperation = "screen";
+  // 光の大きさを SHOT_FX 倍に（撃った所を中心に縮める）
+  ctx.translate(ex, ey); ctx.scale(SHOT_FX, SHOT_FX); ctx.translate(-ex, -ey);
+  // 抜けていく光の筋（右へ広がる）
+  const jet = clamp01(1 - ts / 0.55);
+  if (jet > 0) {
+    const len = 1300 * easeOut(ts / 0.18);
+    const g = ctx.createLinearGradient(ex, ey, ex + len, ey);
+    g.addColorStop(0, rgba([255, 255, 255], 0.95 * jet));
+    g.addColorStop(0.25, rgba(AQUA, 0.8 * jet));
+    g.addColorStop(1, rgba(LIGHT, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(ex, ey - 12); ctx.lineTo(ex + len, ey - 260 * (0.6 + ts)); ctx.lineTo(ex + len, ey + 260 * (0.6 + ts));
+    ctx.lineTo(ex, ey + 12); ctx.closePath(); ctx.fill();
+  }
+  // 広がる輪
+  const ring = ts / 0.45;
+  if (ring < 1) {
+    ctx.lineWidth = 14 * (1 - ring) + 2;
+    ctx.strokeStyle = rgba(AQUA, 0.9 * (1 - ring));
+    ctx.shadowColor = rgba(AQUA, 1); ctx.shadowBlur = 30;
+    ctx.beginPath(); ctx.ellipse(ex, ey, 40 + 620 * easeOut(ring), 30 + 380 * easeOut(ring), 0, 0, Math.PI * 2); ctx.stroke();
+    ctx.shadowBlur = 0;
+  }
+  // かけら
+  for (const sh of SHARDS) {
+    const life = ts / sh.life;
+    if (life >= 1) continue;
+    const d = sh.speed * ts * (1 - 0.35 * life);
+    const x = ex + Math.cos(sh.dir) * d, y = ey + Math.sin(sh.dir) * d + 260 * ts * ts;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(sh.rot + sh.spin * ts);
+    ctx.scale(sh.size, sh.size);
+    ctx.beginPath();
+    sh.pts.forEach(([px, py], k) => k ? ctx.lineTo(px, py) : ctx.moveTo(px, py));
+    ctx.closePath();
+    const g = ctx.createLinearGradient(-1, -1, 1, 1);
+    g.addColorStop(0, rgba([255, 255, 255], 0.95 * (1 - life)));
+    g.addColorStop(1, rgba(AQUA, 0.55 * (1 - life)));
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.lineWidth = 0.06; ctx.strokeStyle = rgba([255, 255, 255], 1 - life);
+    ctx.stroke();
+    ctx.restore();
+  }
+  // 撃った所の強い光
+  const burst = clamp01(1 - ts / 0.25);
+  if (burst > 0) {
+    const r = 380;
+    const g = ctx.createRadialGradient(ex, ey, 0, ex, ey, r);
+    g.addColorStop(0, rgba([255, 255, 255], burst));
+    g.addColorStop(0.3, rgba(AQUA, 0.8 * burst));
+    g.addColorStop(1, rgba(LIGHT, 0));
+    ctx.fillStyle = g;
+    ctx.fillRect(ex - r, ey - r, r * 2, r * 2);
+  }
+  ctx.restore();
+  // 画面ぜんたいが一瞬白く光る
+  const flash = clamp01(1 - ts / 0.12);
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(235, 250, 255, ${0.85 * flash})`;
+    ctx.fillRect(-40, -40, DESIGN_W + 80, DESIGN_H + 80);
+  }
+}
+
+function drawKat(ctx, t) {
+  if (!kat) return;
+  const i = Math.floor(t * kat.fps);
+  if (i < 0 || i >= kat.images.length || !kat.images[i]) return;
+  ctx.drawImage(kat.images[i], kat.x, kat.y, kat.w, kat.h);
+}
+
+function drawText(ctx, text, t, glow = true) {
+  if (!text) return;
+  const enter = easeOut((t - 0.25) / 0.25);
+  if (enter <= 0) return;
+  const a = enter * clamp01((SUMMON_DURATION - t) / FADE_OUT);
+  ctx.save();
+  let size = 120;
+  ctx.font = `${size}px "Dela", sans-serif`;
+  const room = DESIGN_W - 240;
+  const width = ctx.measureText(text).width;
+  if (width > room) { size = size * room / width; ctx.font = `${size}px "Dela", sans-serif`; }
+  ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
+  ctx.globalAlpha = a;
+  ctx.translate(DESIGN_W / 2 - 260 * (1 - enter), TEXT_Y);
+  ctx.transform(1, 0, -0.18, 1, 0, 0);   // 少し斜めに
+  ctx.lineJoin = "round";
+  if (glow) {
+    ctx.shadowColor = rgba(AQUA, 0.9);
+    ctx.shadowBlur = 28;
+  }
+  ctx.lineWidth = size * 0.16;
+  ctx.strokeStyle = "rgb(8, 20, 90)";
+  ctx.strokeText(text, 0, 0);
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = "#fff";
+  ctx.fillText(text, 0, 0);
+  // 文字の上を走る光
+  const sweep = (t - 0.45) / 0.5;
+  if (glow && sweep > 0 && sweep < 1) {
+    ctx.globalCompositeOperation = "source-atop";
+    const x = -1000 + 2000 * sweep;
+    const g = ctx.createLinearGradient(x - 160, 0, x + 160, 0);
+    g.addColorStop(0, "rgba(150, 240, 255, 0)");
+    g.addColorStop(0.5, "rgba(150, 240, 255, 0.85)");
+    g.addColorStop(1, "rgba(150, 240, 255, 0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(-1100, -size * 1.2, 2200, size * 1.5);
+  }
+  ctx.restore();
+}
+
+const screenCanvas = document.getElementById("screen");
+const out = screenCanvas.getContext("2d");
+
+function fitCanvas(w = window.innerWidth || DESIGN_W, h = window.innerHeight || DESIGN_H) {
+  screenCanvas.width = w; screenCanvas.height = h;
+}
+
+function drawFrame(t, s, text) {
+  const w = screenCanvas.width, h = screenCanvas.height;
+  const [sx, sy] = shake(t);
+  const base = () => { out.setTransform(w / DESIGN_W, 0, 0, h / DESIGN_H, 0, 0); out.translate(sx, sy); };
+  out.setTransform(1, 0, 0, 1, 0, 0);
+  out.clearRect(0, 0, w, h);
+  base();
+  const tm = t - SHOT;   // 今までの召喚の場面の時間
+  // 暗がり：撃つ前は少し濃いめ、撃ったあとは今までの濃さへ
+  const pre = 0.72 * clamp01(t / 0.2) * (1 - clamp01(tm / 0.4));
+  out.fillStyle = rgba(DIM, Math.max(pre, tm > 0 ? 0.6 * overall(tm) : 0));
+  out.fillRect(-40, -40, DESIGN_W + 80, DESIGN_H + 80);
+  if (tm > 0) {
+    drawBand(out, tm, s); base();
+    if (!s.figure) { drawFloorLight(out, tm); drawSplash(out, avatarFeet(), tm, false); }
+  }
+  drawAvatar(out, t);
+  if (SHOW_GUN) drawGun(out, t);      // 銃は手の上に重ねる（指を銃でかくす）
+  if (tm > 0 && !s.figure) drawSplash(out, avatarFeet(), tm, true);   // 足元のしぶき（手前の半分）
+  if (tm > 0) {
+    if (s.figure) {
+      drawFloorLight(out, tm);
+      drawBody(out, s, tm);
+    }
+    drawKat(out, tm);
+    drawText(out, text, tm, s.figure);
+  }
+  drawShot(out, t);
+}
+
+// ---------- 再生 ----------
+
+let frameRequest = 0, playToken = 0;
+function stop() {
+  playToken++;
+  cancelAnimationFrame(frameRequest);
+  if (sound) sound.pause();
+  out.setTransform(1, 0, 0, 1, 0, 0);
+  out.clearRect(0, 0, screenCanvas.width, screenCanvas.height);
+}
+
+async function prepareAll(s) {
+  await Promise.all([prepare(s), katReady, avatarReady, document.fonts.load('120px "Dela"')]);
+  prepareSound(s.sound);
+}
+
+async function play() {
+  stop();
+  fitCanvas();
+  const token = playToken;
+  // OBS は設定（CSS）をあとから足し、変えることもあるので、再生のたびに読み直す
+  const s = readSummonSettings();
+  const [text] = await Promise.all([readText(), prepareAll(s)]);
+  if (token !== playToken) return;
+  const muted = new URLSearchParams(location.search).get("mute") === "1";
+  let soundStarted = false;
+  const started = performance.now();
+  const step = now => {
+    const t = (now - started) / 1000;
+    if (t >= TOTAL) { stop(); return; }
+    // 音は撃つ瞬間から鳴らす
+    if (!soundStarted && t >= SHOT) {
+      soundStarted = true;
+      if (sound && !muted) {
+        sound.currentTime = 0;
+        sound.play().catch(e => console.error("音を鳴らせない: " + e));
+      }
+    }
+    drawFrame(t, s, text);
+    frameRequest = requestAnimationFrame(step);
+  };
+  frameRequest = requestAnimationFrame(step);
+}
+
+window.addEventListener("obsSourceActiveChanged", e => {
+  if (e.detail && e.detail.active) play(); else stop();
+});
+window.addEventListener("resize", () => fitCanvas());
+
+const query = new URLSearchParams(location.search);
+document.body.classList.toggle("bg", query.get("bg") === "1");
+new Promise(r => setTimeout(r, 300))   // OBS が設定（CSS）を足すのを待つ
+  .then(async () => {
+    fitCanvas();
+    // 重い準備（画像・文字の形・音の読み込み）は、OBS に読み込まれた時点で済ませておく
+    const s = readSummonSettings();
+    await prepareAll(s);
+    if (query.has("t")) {
+      drawFrame(parseFloat(query.get("t")), s, await readText());
+      // 描いた絵を画像の文字列としてページに書き出す（画面に出さない Chrome はキャンバスを撮影に写さないため）
+      const pre = document.createElement("pre");
+      pre.id = "png";
+      try { pre.textContent = screenCanvas.toDataURL("image/png"); } catch (e) { pre.textContent = "error " + e; }
+      document.body.appendChild(pre);
+      document.title = `ready カッ${kat ? kat.images.filter(Boolean).length : 0} 絵${picture ? "あり" : "なし"}`;
+    } else if (query.has("autoplay")) {
+      play();
+    }
+  });
+</script>
+<script>
+// 外配信演出：親ページ（index.html）からの合図で再生する（素材をそろえる.ps1 が足した行）
+addEventListener("message", e => {
+  const d = e.data;
+  if (!d || d.type !== "play") return;
+  if (d.redemption && typeof redemptions !== "undefined") redemptions.push(d.redemption);  // オレカ：引き換えた人とセリフ
+  if (typeof play === "function") play(d.text);
+  else if (typeof build === "function") { build(); scheduleClose(); }                     // 戦闘メニュー
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>オレカ風カットイン</title>
+<!--
+  オレカ風カットイン（縦長 9:16、約7秒）
+    1. 赤いしま模様に、黒い影つきの青い「ド」がゆっくり上へ登っていく
+    2. 立ち絵が真っ黒な影で出て、下に「？？？があらわれた！」
+    3. 光って影が消え、立ち絵の色が出る
+    4. 斜めの帯2本に顔、引き換えた人のセリフを縦書きで
+  OBS のスクリプト「オレカ演出.lua」が、ボタンが押されたときに画面へ重ねる（大きさ・場所は OBS で変える）。
+  セリフと名前は、チャンネルポイントを引き換えた人のもの（Streamer.bot から受け取る）。
+
+  確認用：
+    ?t=1.2                     … その時刻のコマを PNG にして書き出す
+    ?text=セリフ&name=名前      … 出す文字を指定
+    ?autoplay=1                … すぐに再生
+-->
+<style>
+@font-face { font-family: "Dela"; src: url("素材/DelaGothicOne-Regular.ttf"); }
+html, body { margin: 0; background: transparent; overflow: hidden; }
+canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="共通.js"></script>
+<script>
+"use strict";
+// 演出の長さ（秒）。オレカ演出.lua の DURATION と同じにする（テストで確かめている）
+const DURATION = 7.0;
+const T = { bgIn: 0.0, shadow: 0.25, appeared: 0.55, reveal: 2.6, bandsIn: 3.4, textIn: 3.65, out: 6.45 };
+const BANDS = [  // 帯：中心の高さ、太さ、入ってくる向き（1=右から、-1=左から）
+  { y: 620, h: 400, from: 1 },
+  { y: 1120, h: 400, from: -1 },
+];
+const TILT = -0.2;   // 帯の傾き（ラジアン）
+
+const canvas = document.getElementById("c");
+let g = setupCanvas(canvas);
+let pictures = [null, null, null];
+let look = null;
+
+function readLook(redemption) {
+  return {
+    text: (redemption && redemption.input.trim()) || pick("text", "いくぞ！ここからが本番だ！"),
+    name: (redemption && redemption.name) || pick("name", ""),
+    images: [imageSrc(pick("image1", ""), "素材/キャラ.png"), imageSrc(pick("image2", ""), "素材/写真.png"),
+             imageSrc(pick("image3", ""), "素材/立ち絵.webp")],
+    eyes: [String(pick("eye1", "50 10.6 34")).split(/\s+/).map(Number),
+           String(pick("eye2", "62.4 53.7 42")).split(/\s+/).map(Number)],
+    appear: pick("appear", "？？？があらわれた！"),
+  };
+}
+
+async function prepare(l) {
+  pictures = await Promise.all(l.images.map(loadImage));
+  look = l;
+}
+
+// --- 背景：赤いしま -------------------------------------------------------
+const STRIPES = (() => {
+  const list = [];
+  let x = 0, n = 0;
+  const colors = ["#c4301c", "#2a0605", "#e8572a", "#8a1010", "#ff8a3a", "#3a0808", "#d23b4e"];
+  while (x < DESIGN_W) {
+    const w = [44, 18, 70, 14, 36, 58, 20, 30][n % 8];
+    list.push({ x, w, color: colors[n % colors.length], line: n % 3 === 0 });
+    x += w; n++;
+  }
+  return list;
+})();
+
+function drawBackground(t) {
+  const k = easeOut((t - T.bgIn) / 0.25);
+  const h = DESIGN_H * k;
+  for (const s of STRIPES) {
+    g.fillStyle = s.color;
+    g.fillRect(s.x, 0, s.w + 1, h);
+    if (s.line) { g.fillStyle = "rgba(255,200,160,0.45)"; g.fillRect(s.x + 2, 0, 3, h); }
+  }
+  const shade = g.createLinearGradient(0, 0, 0, DESIGN_H);
+  shade.addColorStop(0, "rgba(0,0,0,0.5)");
+  shade.addColorStop(0.3, "rgba(0,0,0,0.1)");
+  shade.addColorStop(0.75, "rgba(0,0,0,0.15)");
+  shade.addColorStop(1, "rgba(0,0,0,0.6)");
+  g.fillStyle = shade;
+  g.fillRect(0, 0, DESIGN_W, h);
+}
+
+// --- 黒い影つきの「ド」が、ゆっくり上へ登る ----------------------------------
+// [x, 最初の y, 大きさ, 傾き, 出る時刻]。上へ抜けたら下から出直す
+const DOS = [
+  [170, 380, 420, -0.22, 0.05], [880, 300, 340, 0.2, 0.12], [120, 900, 300, -0.32, 0.18],
+  [930, 860, 280, 0.28, 0.22], [230, 1380, 330, -0.26, 0.26], [860, 1450, 300, 0.24, 0.3],
+  [150, 1850, 260, -0.3, 0.34], [900, 1900, 280, 0.3, 0.38],
+];
+const RISE = 140;        // 1秒に登る量
+const LOOP = DESIGN_H + 500;
+
+function drawDos(t) {
+  g.font = `400px ${DELA}`;
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  for (const [x, y0, size, rot, at] of DOS) {
+    const k = (t - at) / 0.18;
+    if (k <= 0) continue;
+    // 上へ登り、画面の上へ抜けたら下から出直す
+    let y = y0 - RISE * (t - at);
+    y = ((y + 400) % LOOP + LOOP) % LOOP - 400;
+    const s = size / 400 * lerp(1.5, 1, easeOutBack(k));
+    const shadow = 26 * clamp01((t - at - 0.1) / 0.35);   // 黒い影がじわっと出てくる
+    g.save();
+    g.translate(x, y);
+    g.rotate(rot);
+    g.scale(s, s);
+    g.globalAlpha = clamp01(k * 2);
+    if (shadow > 0) {
+      g.fillStyle = "rgba(0,0,0,0.85)";
+      g.fillText("ド", shadow, shadow * 1.2);
+    }
+    strokeText(g, "ド", 0, 0, "#25b4d6", [["#000", 30], ["#0b4f6a", 18]]);
+    g.fillStyle = "rgba(255,255,255,0.35)";
+    g.save(); g.beginPath(); g.rect(-220, -220, 440, 140); g.clip(); g.fillText("ド", 0, 0); g.restore();
+    g.restore();
+  }
+  g.globalAlpha = 1;
+}
+
+// --- 立ち絵：最初は真っ黒な影、光って色が出る ---------------------------------
+let silhouetteCache = null;
+function silhouette(img) {
+  if (silhouetteCache && silhouetteCache.img === img) return silhouetteCache.canvas;
+  const c = document.createElement("canvas");
+  c.width = img.width; c.height = img.height;
+  const x = c.getContext("2d");
+  x.drawImage(img, 0, 0);
+  x.globalCompositeOperation = "source-atop";
+  x.fillStyle = "#07030c";
+  x.fillRect(0, 0, c.width, c.height);
+  silhouetteCache = { img, canvas: c };
+  return c;
+}
+
+function drawFigure(t, img) {
+  if (!img || t < T.shadow) return;
+  const k = easeOut((t - T.shadow) / 0.35);
+  const fade = 1 - clamp01((t - T.bandsIn) / 0.3);   // 帯が来たら下がる
+  if (fade <= 0) return;
+  const h = 1500, w = img.width * h / img.height;
+  const zoom = lerp(1.15, 1, k) * (1 + 0.03 * clamp01((t - T.reveal) / 0.8));
+  const x = DESIGN_W / 2 - w * zoom / 2, y = 120 + lerp(60, 0, k);
+  g.save();
+  // 影のあいだは影だけを出し、光ったら色の絵に入れかえる（影の下から色が透けないように）
+  const dark = 1 - clamp01((t - T.reveal) / 0.4);
+  if (dark < 1) {
+    g.globalAlpha = k * fade * (1 - dark);
+    g.drawImage(img, x, y, w * zoom, h * zoom);
+  }
+  if (dark > 0) {
+    g.globalAlpha = k * fade * dark;
+    g.drawImage(silhouette(img), x, y, w * zoom, h * zoom);
+  }
+  g.restore();
+  // 正体が出るときの光
+  const flash = 1 - clamp01((t - T.reveal) / 0.35);
+  if (t >= T.reveal && flash > 0) {
+    g.fillStyle = `rgba(255,255,255,${0.85 * flash})`;
+    g.fillRect(0, 0, DESIGN_W, DESIGN_H);
+  }
+}
+
+// --- 「？？？があらわれた！」 --------------------------------------------------
+function drawAppear(t, text) {
+  const k = (t - T.appeared) / 0.3;
+  if (k <= 0) return;
+  const fade = 1 - clamp01((t - T.bandsIn) / 0.25);
+  if (fade <= 0) return;
+  // 「が」の後ろで2行に分ける（「？？？が」「あらわれた！」）
+  const cut = text.indexOf("が");
+  const lines = cut > 0 && cut < text.length - 1 ? [text.slice(0, cut + 1), text.slice(cut + 1)] : [text];
+  g.save();
+  g.globalAlpha = fade;
+  g.translate(DESIGN_W / 2, 1560);
+  g.rotate(-0.06);
+  const s = lerp(1.8, 1, easeOutBack(k));
+  g.scale(s, s);
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  lines.forEach((line, i) => {
+    let size = i === 0 && lines.length > 1 ? 110 : 140;
+    g.font = `${size}px ${DELA}`;
+    const w = g.measureText(line).width;
+    if (w > 980) { size = Math.floor(size * 980 / w); g.font = `${size}px ${DELA}`; }
+    const y = (i - (lines.length - 1) / 2) * 150 + (i === 0 && lines.length > 1 ? -10 : 0);
+    const x = lines.length > 1 ? (i === 0 ? -140 : 60) : 0;
+    const fill = g.createLinearGradient(0, y - size / 2, 0, y + size / 2);
+    fill.addColorStop(0, "#fff6a0"); fill.addColorStop(0.5, "#ffb21e"); fill.addColorStop(1, "#ff5a00");
+    strokeText(g, line, x, y, fill, [["#ffffff", size * 0.34], ["#5a0d00", size * 0.18]]);
+  });
+  g.restore();
+}
+
+// --- 斜めの帯に顔 ---------------------------------------------------------
+function bandPath(cx, cy, w, h) {
+  g.beginPath();
+  g.moveTo(cx - w / 2, cy + h / 2);
+  g.lineTo(cx - w / 2 + 140, cy - h / 2);
+  g.lineTo(cx + w / 2, cy - h / 2);
+  g.lineTo(cx + w / 2 - 140, cy + h / 2);
+  g.closePath();
+}
+
+function drawBand(band, picture, eye, t, index) {
+  const k = easeOut((t - T.bandsIn - index * 0.1) / 0.3);
+  if (k <= 0) return;
+  const out = easeOut((t - T.out) / 0.35);
+  const slide = (1 - k) * 1800 * band.from + out * 1800 * -band.from;
+  const w = 1700, h = band.h;
+  g.save();
+  g.translate(DESIGN_W / 2 + slide, band.y);
+  g.rotate(TILT);
+  bandPath(0, 0, w + 44, h + 44); g.fillStyle = "#000"; g.fill();
+  bandPath(0, 0, w + 18, h + 18); g.fillStyle = index === 0 ? "#f2c230" : "#36c9e8"; g.fill();
+  const fill = g.createLinearGradient(0, -h / 2, 0, h / 2);
+  fill.addColorStop(0, index === 0 ? "#bff3ff" : "#ffd1e6");
+  fill.addColorStop(1, index === 0 ? "#4cc3e6" : "#ff7fb0");
+  bandPath(0, 0, w, h); g.fillStyle = fill; g.fill();
+  g.save();
+  bandPath(0, 0, w, h); g.clip();
+  if (picture) {
+    const [ex, ey, ew] = eye;
+    const scale = 1150 / (picture.width * ew / 100);
+    const drift = lerp(50, -50, clamp01(t / DURATION)) * band.from;
+    g.drawImage(picture, -picture.width * ex / 100 * scale + drift - 180 * band.from,
+      -picture.height * ey / 100 * scale, picture.width * scale, picture.height * scale);
+  }
+  g.fillStyle = "rgba(0,0,0,0.18)";
+  for (let y = -h / 2; y < h / 2; y += 9) g.fillRect(-w / 2, y, w, 3);
+  g.restore();
+  g.restore();
+}
+
+// --- 縦書きのセリフ -------------------------------------------------------
+const ROTATE = "ー－―〜～…‥（）「」『』【】()[]<>＜＞=＝";
+const SMALL_UP = "、。，．";
+
+function layoutColumns(text, size, height) {
+  const per = Math.max(1, Math.floor(height / size));
+  const chars = Array.from(text.replace(/\s+/g, " ").trim());
+  const columns = [];
+  for (let i = 0; i < chars.length; i += per) columns.push(chars.slice(i, i + per));
+  return columns;
+}
+
+function fitText(text) {
+  const height = 1300;
+  for (let size = 150; size >= 66; size -= 6) {
+    const cols = layoutColumns(text, size, height);
+    if (cols.length <= 4) return { size, cols };
+  }
+  const cols = layoutColumns(text, 66, height).slice(0, 4);
+  const last = cols[3];
+  if (last) last[last.length - 1] = "…";
+  return { size: 66, cols };
+}
+
+function drawVertical(chars, x, top, size, fill, strokes, k) {
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    const appear = clamp01(k * chars.length * 1.6 - i * 0.6);
+    if (appear <= 0) break;
+    const y = top + size * (i + 0.5);
+    g.save();
+    g.translate(x, y);
+    g.scale(lerp(1.8, 1, easeOutBack(appear)), lerp(1.8, 1, easeOutBack(appear)));
+    g.globalAlpha *= appear;
+    if (ROTATE.includes(ch)) g.rotate(Math.PI / 2);
+    if (SMALL_UP.includes(ch)) g.translate(size * 0.3, -size * 0.3);
+    strokeText(g, ch, 0, 0, fill, strokes);
+    g.restore();
+  }
+}
+
+function drawSpeech(t, l) {
+  const k = clamp01((t - T.textIn) / 0.9);
+  if (k <= 0) return;
+  const fade = 1 - clamp01((t - T.out) / 0.3);
+  const { size, cols } = fitText(l.text);
+  g.save();
+  g.globalAlpha = fade;
+  g.font = `${size}px ${DELA}`;
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  const gap = size * 1.12;
+  const right = 900;   // 右の列から左へ読む
+  const top = 300;
+  cols.forEach((col, i) => {
+    const colK = clamp01(k * cols.length - i * 0.5);
+    drawVertical(col, right - i * gap, top, size, "#ffffff",
+      [["#1b5e20", size * 0.34], ["#000", size * 0.22]], colK);
+  });
+  if (l.name) {
+    const ns = Math.round(size * 0.42);
+    g.font = `${ns}px ${DELA}`;
+    drawVertical(Array.from(l.name).slice(0, 16), right + gap * 0.62 + ns * 0.2, top, ns, "#ffe14d",
+      [["#000", ns * 0.4]], clamp01(k * 2));
+  }
+  g.restore();
+}
+
+function drawFrame(t, l) {
+  g.save();
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, canvas.width, canvas.height);
+  g.restore();
+  const out = easeOut((t - T.out) / 0.45);
+  g.save();
+  g.globalAlpha = 1 - out;
+  drawBackground(t);
+  drawDos(t);
+  g.restore();
+  drawFigure(t, pictures[2]);
+  drawAppear(t, l.appear);
+  drawBand(BANDS[0], pictures[0], l.eyes[0], t, 0);
+  drawBand(BANDS[1], pictures[1], l.eyes[1], t, 1);
+  drawSpeech(t, l);
+}
+
+// --- 再生 -----------------------------------------------------------------
+let frameRequest = null, playToken = 0;
+function stop() {
+  playToken++;
+  if (frameRequest) cancelAnimationFrame(frameRequest);
+  frameRequest = null;
+  g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, canvas.width, canvas.height); g.restore();
+}
+
+async function play() {
+  stop();
+  const token = playToken;
+  g = setupCanvas(canvas);
+  await prepare(readLook(takeRedemption()));
+  if (token !== playToken) return;
+  const started = performance.now();
+  const step = now => {
+    const t = (now - started) / 1000;
+    drawFrame(t, look);
+    if (t < DURATION) frameRequest = requestAnimationFrame(step);
+    else stop();
+  };
+  frameRequest = requestAnimationFrame(step);
+}
+
+window.addEventListener("obsSourceActiveChanged", e => {
+  if (e.detail && e.detail.active) play(); else stop();
+});
+window.addEventListener("resize", () => { g = setupCanvas(canvas); });
+
+void 0 && listenRedemptions(() => String(pick("reward", "オレカ風カットイン")).split("|"));
+
+const query = new URLSearchParams(location.search);
+document.fonts.load(`100px ${DELA}`).catch(() => {})
+  .then(() => new Promise(r => setTimeout(r, 300)))   // OBS が設定（CSS）を足すのを待つ
+  .then(async () => {
+    if (query.has("t")) {
+      g = setupCanvas(canvas, DESIGN_W, DESIGN_H);
+      await prepare(readLook(null));
+      drawFrame(parseFloat(query.get("t")), look);
+      dumpFrame(canvas);
+    } else if (query.has("autoplay")) {
+      play();
+    }
+  });
+</script>
+<script>
+// 外配信演出：親ページ（index.html）からの合図で再生する（素材をそろえる.ps1 が足した行）
+addEventListener("message", e => {
+  const d = e.data;
+  if (!d || d.type !== "play") return;
+  if (d.redemption && typeof redemptions !== "undefined") redemptions.push(d.redemption);  // オレカ：引き換えた人とセリフ
+  if (typeof play === "function") play(d.text);
+  else if (typeof build === "function") { build(); scheduleClose(); }                     // 戦闘メニュー
+});
+</script>
+</body>
+</html>

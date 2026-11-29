@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>オレカ風コマンドルーレット</title>
+<!--
+  オレカ風コマンドルーレット（縦長 9:16）
+    1. 引き換えた人の名前が左から緑で、「のターン！」が右から黄色で入る
+    2. 6枚の札を光が回り、1つで止まる
+    3. 「★→★★」で止まったら表が横にずれて2ページ目へ（「コマンドがパワーアップ！」）、もう一度回る
+       「★★→★★★」なら3ページ目へ、「★★★→★」なら1ページ目へ戻る
+    4. ★のない札で止まったら、赤い札に結果を出して終わり（回るのは最大4回。4回目は★の札には止まらない）
+  札の言葉は OBS のスクリプト「オレカ演出.lua」の設定で、ページごとに「|」で区切って変えられる。
+
+  確認用：
+    ?t=2.0&picks=1,0&name=名前   … その時刻のコマを PNG にして書き出す（picks は各回に止まる札 0〜5）
+    ?autoplay=1                  … すぐに再生
+-->
+<style>
+@font-face { font-family: "Dela"; src: url("素材/DelaGothicOne-Regular.ttf"); }
+html, body { margin: 0; background: transparent; overflow: hidden; }
+canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script src="共通.js"></script>
+<script>
+"use strict";
+// 演出の長さ（秒）＝いちばん長くなったとき（4回回る）。オレカ演出.lua の DURATION と同じにする
+const DURATION = 13.7;
+const MAX_SPINS = 4;
+const START = 0.8;     // 最初に回り始める時刻
+const SPIN = 1.7;      // 1回回る長さ
+const BLINK = 0.35;    // ★で止まったあと、ページが動くまで
+const SLIDE = 0.7;     // ページが横にずれる長さ
+const LAPS = 3;        // 止まるまでに光が回る周の数
+const PLATE = { w: 660, h: 100, gap: 16, x: 540, top: 860 };
+const DEFAULT_PAGES = [
+  "ためる|★→★★|★→★★|ミス|★→★★|ほほえんでいる",
+  "会心の一撃|★★→★★★|ミス|★★→★★★|ガード|★★→★★★",
+  "ひっさつわざ|★★★→★|ひっさつわざ|会心の一撃|★★★→★|ひっさつわざ",
+];
+
+const canvas = document.getElementById("c");
+let g = setupCanvas(canvas);
+let look = null;
+let figure = null;
+
+function readPages() {
+  return [1, 2, 3].map(n => {
+    const list = String(pick("page" + n, DEFAULT_PAGES[n - 1])).split("|").map(s => s.trim()).filter(Boolean).slice(0, 6);
+    while (list.length < 6) list.push("ミス");
+    return list;
+  });
+}
+
+// 「★→★★」なら行き先のページ（0〜2）、★の札でなければ -1
+function starDestination(text) {
+  const m = /^\s*(★+)\s*→\s*(★+)\s*$/.exec(text);
+  if (!m) return -1;
+  return Math.max(0, Math.min(2, m[2].length - 1));
+}
+
+// 回る順番と時刻を最初に全部決める
+function makePlan(pages, picks) {
+  const spins = [];
+  let t = START, page = 0, from = 0;
+  for (let i = 0; i < MAX_SPINS; i++) {
+    let pool = [0, 1, 2, 3, 4, 5];
+    if (i === MAX_SPINS - 1) {   // 最後の回は★の札に止まらない
+      const plain = pool.filter(j => starDestination(pages[page][j]) < 0);
+      if (plain.length) pool = plain;
+    }
+    let target = picks && picks[i] !== undefined ? picks[i] : pool[Math.floor(Math.random() * pool.length)];
+    if (!pool.includes(target)) target = pool[0];
+    const spin = { page, from, target, start: t, end: t + SPIN };
+    spins.push(spin);
+    t += SPIN;
+    const dest = starDestination(pages[page][target]);
+    if (dest >= 0 && i < MAX_SPINS - 1) {
+      spin.next = dest;
+      spin.slideAt = t + BLINK;
+      t += BLINK + SLIDE;
+      from = 0;
+      page = dest;
+      continue;
+    }
+    break;
+  }
+  const last = spins[spins.length - 1];
+  return { spins, resultAt: last.end + 0.5, outAt: last.end + 2.5, endAt: last.end + 2.9,
+           result: pages[last.page][last.target] };
+}
+
+function readLook(redemption) {
+  const pages = readPages();
+  const query = new URLSearchParams(location.search);
+  const picks = query.has("picks") ? query.get("picks").split(",").map(Number) : null;
+  return {
+    pages,
+    plan: makePlan(pages, picks),
+    name: (redemption && redemption.name) || pick("name", "らずりー"),
+    image: imageSrc(pick("image3", ""), "素材/立ち絵.webp"),
+  };
+}
+
+// t 秒目に光っている札
+function litIndex(spin, t) {
+  const steps = 6 * LAPS + spin.target - spin.from;
+  const u = clamp01((t - spin.start) / SPIN);
+  const p = steps * (1 - Math.pow(1 - u, 3));
+  return (spin.from + Math.min(steps, Math.floor(p))) % 6;
+}
+
+// --- 札 -------------------------------------------------------------------
+function roundRect(x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.closePath();
+}
+
+function drawLeaves(x, y, w, h) {
+  g.fillStyle = "#2f8a3a";
+  for (let i = 0; i < 9; i++) {
+    for (const [px, py, dir] of [[x + 18 + i * (w - 36) / 8, y - 4, -1], [x + 18 + i * (w - 36) / 8, y + h + 4, 1]]) {
+      g.beginPath();
+      g.ellipse(px, py, 10, 4.5, (i % 2 ? 0.5 : -0.5) * dir, 0, Math.PI * 2);
+      g.fill();
+    }
+  }
+}
+
+function drawPlate(text, cx, cy, state, appear) {
+  // state: "normal" / "lit"（光っている）/ "dim"（選ばれなかった）/ "chosen"（止まった札）
+  const w = PLATE.w, h = PLATE.h, x = cx - w / 2, y = cy - h / 2;
+  g.save();
+  g.globalAlpha *= appear * (state === "dim" ? 0.5 : 1);
+  g.translate(cx, cy);
+  const s = lerp(0.6, 1, easeOutBack(appear)) * (state === "chosen" ? 1.05 : 1);
+  g.scale(s, s);
+  g.translate(-cx, -cy);
+  roundRect(x - 10, y - 10, w + 20, h + 20, 14); g.fillStyle = "#0f3317"; g.fill();
+  roundRect(x - 5, y - 5, w + 10, h + 10, 11); g.fillStyle = "#58b85f"; g.fill();
+  roundRect(x, y, w, h, 8);
+  if (state === "lit" || state === "chosen") {
+    const glow = g.createLinearGradient(0, y, 0, y + h);
+    glow.addColorStop(0, "#c8fff8"); glow.addColorStop(0.5, "#5fe8dc"); glow.addColorStop(1, "#29bfb4");
+    g.fillStyle = glow;
+    g.shadowColor = "#7ffff0"; g.shadowBlur = 40;
+  } else {
+    const paper = g.createLinearGradient(0, y, 0, y + h);
+    paper.addColorStop(0, "#fffef6"); paper.addColorStop(1, "#e4dfc8");
+    g.fillStyle = paper;
+  }
+  g.fill();
+  g.shadowBlur = 0;
+  roundRect(x + 4, y + 4, w - 8, h - 8, 6);
+  g.strokeStyle = "rgba(15,51,23,0.35)"; g.lineWidth = 3; g.stroke();
+  drawLeaves(x, y, w, h);
+  let size = 52;
+  g.font = `${size}px ${DELA}`;
+  const width = g.measureText(text).width;
+  if (width > w - 60) { size = Math.floor(size * (w - 60) / width); g.font = `${size}px ${DELA}`; }
+  g.textAlign = "center"; g.textBaseline = "middle";
+  g.fillStyle = state === "lit" || state === "chosen" ? "#063a36" : "#1b1b1b";
+  g.fillText(text, cx, cy + 3);
+  g.restore();
+}
+
+// 1ページ分（6枚）を描く。dx は横のずれ
+function drawPage(texts, dx, t, lit, chosen, blink) {
+  texts.forEach((text, i) => {
+    const appear = clamp01((t - 0.35 - i * 0.05) / 0.25);
+    if (appear <= 0) return;
+    let state = "normal";
+    if (chosen >= 0) state = i === chosen ? (blink ? "lit" : "chosen") : "dim";
+    else if (i === lit) state = "lit";
+    drawPlate(text, PLATE.x + dx, PLATE.top + i * (PLATE.h + PLATE.gap) + PLATE.h / 2, state, appear);
+  });
+}
+
+// --- 「（名前）のターン！」：名前は左から緑で、「のターン！」は右から黄色で -----------------
+function drawTurn(t, name) {
+  const kName = easeOut((t - 0.0) / 0.4);
+  const kTurn = easeOut((t - 0.15) / 0.4);
+  if (kName <= 0) return;
+  const cy = 620;   // 札のすぐ上（2026-11-14 間をつめた）
+  g.save();
+  const label = Array.from(name).slice(0, 16).join("");
+  let size = 118;
+  g.font = `${size}px ${DELA}`;
+  let nameW = g.measureText(label).width;
+  if (nameW > 960) { size = Math.floor(size * 960 / nameW); g.font = `${size}px ${DELA}`; nameW = g.measureText(label).width; }
+  g.textBaseline = "alphabetic";
+  // 名前：左の上から、少し傾けて
+  g.textAlign = "left";
+  g.save();
+  g.translate(lerp(-nameW - 200, 60, kName), cy + 10);
+  g.rotate(-0.06);
+  strokeText(g, label, 0, 0, "#7ef04f", [["#ffffff", 28], ["#0d3d10", 15]]);
+  g.restore();
+  // のターン！：右の下から
+  g.font = `80px ${DELA}`;
+  g.textAlign = "right";
+  strokeText(g, "のターン！", lerp(DESIGN_W + 600, DESIGN_W - 60, kTurn), cy + 120,
+    "#ffe75a", [["#ffffff", 22], ["#3a2400", 12]]);
+  g.restore();
+}
+
+// --- 「コマンドがパワーアップ！」 ----------------------------------------------
+function drawPowerUp(t, spins) {
+  for (const s of spins) {
+    if (s.next === undefined) continue;
+    const k = (t - s.slideAt) / 0.25;
+    const until = s.slideAt + SLIDE + SPIN * 0.6;
+    if (k <= 0 || t > until) continue;
+    const fade = clamp01((until - t) / 0.25);
+    g.save();
+    g.globalAlpha *= fade;
+    g.font = `56px ${DELA}`;
+    g.textAlign = "center"; g.textBaseline = "middle";
+    const y = PLATE.top + 6 * (PLATE.h + PLATE.gap) + 40;
+    g.fillStyle = "rgba(0,0,0,0.6)";
+    g.fillRect(PLATE.x - 360, y - 42, 720, 84);
+    const down = s.next < s.page; // ★★★→★ で最初へ戻るときはパワーダウン
+    strokeText(g, down ? "コマンドがパワーダウン…" : "コマンドがパワーアップ！", PLATE.x + lerp(300, 0, easeOut(k)), y, "#ffffff", [["#0b4f6a", 12]]);
+    g.restore();
+  }
+}
+
+// --- 結果の札（赤黒に金のふち） -------------------------------------------
+function drawResult(t, text, at) {
+  const k = (t - at) / 0.3;
+  if (k <= 0) return;
+  const cx = 540, cy = 1720, w = 940, h = 124;
+  g.save();
+  g.translate(cx, cy);
+  const s = lerp(1.8, 1, easeOutBack(k));
+  g.scale(s, s);
+  g.globalAlpha *= clamp01(k * 2);
+  roundRect(-w / 2 - 12, -h / 2 - 12, w + 24, h + 24, 18); g.fillStyle = "#1a0b06"; g.fill();
+  const gold = g.createLinearGradient(0, -h / 2 - 7, 0, h / 2 + 7);
+  gold.addColorStop(0, "#fff0a8"); gold.addColorStop(0.5, "#d49a2a"); gold.addColorStop(1, "#7a4a10");
+  roundRect(-w / 2 - 7, -h / 2 - 7, w + 14, h + 14, 15); g.fillStyle = gold; g.fill();
+  const red = g.createLinearGradient(0, -h / 2, 0, h / 2);
+  red.addColorStop(0, "#c0241c"); red.addColorStop(1, "#4a0806");
+  roundRect(-w / 2, -h / 2, w, h, 10); g.fillStyle = red; g.fill();
+  g.fillStyle = "#d49a2a";
+  for (const side of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(side * (w / 2 - 24), 0); g.lineTo(side * (w / 2 - 44), -20); g.lineTo(side * (w / 2 - 64), 0);
+    g.lineTo(side * (w / 2 - 44), 20); g.closePath(); g.fill();
+  }
+  let size = 70;
+  g.font = `${size}px ${DELA}`;
+  const tw = g.measureText(text).width;
+  if (tw > w - 180) { size = Math.floor(size * (w - 180) / tw); g.font = `${size}px ${DELA}`; }
+  g.textAlign = "center"; g.textBaseline = "middle";
+  strokeText(g, text, 0, 4, "#ffffff", [["#2a0402", 12]]);
+  g.restore();
+}
+
+function drawFrame(t, l) {
+  g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, canvas.width, canvas.height); g.restore();
+  const plan = l.plan;
+  if (t >= plan.endAt) return;
+  const out = clamp01((t - plan.outAt) / 0.4);
+  g.save();
+  g.globalAlpha = 1 - out;
+  // 後ろ：暗い板と、立ち絵（ゲームでモンスターが札の後ろにいるように）
+  const dark = clamp01(t / 0.3);
+  const bg = g.createLinearGradient(0, 0, 0, DESIGN_H);
+  bg.addColorStop(0, `rgba(10,20,40,${0.55 * dark})`); bg.addColorStop(1, `rgba(0,0,0,${0.75 * dark})`);
+  g.fillStyle = bg;
+  roundRect(0, 0, DESIGN_W, DESIGN_H, 40); g.fill();
+  drawTurn(t, l.name);
+  // 今のページと、ずれている途中なら次のページ
+  let spin = plan.spins[0];
+  for (const s of plan.spins) if (t >= s.start - (BLINK + SLIDE)) spin = s;
+  const prev = plan.spins[plan.spins.indexOf(spin) - 1];
+  if (prev && t < spin.start) {
+    // ページが横にずれている
+    const u = easeOut((t - prev.slideAt) / SLIDE);
+    if (t < prev.slideAt) {
+      const blink = Math.floor((t - prev.end) * 10) % 2 === 0;
+      drawPage(l.pages[prev.page], 0, t, -1, prev.target, blink);
+    } else {
+      drawPage(l.pages[prev.page], -DESIGN_W * u, t, -1, prev.target, false);
+      drawPage(l.pages[spin.page], DESIGN_W * (1 - u), t, -1, -1, false);
+    }
+  } else if (t < spin.start) {
+    drawPage(l.pages[spin.page], 0, t, -1, -1, false);
+  } else if (t < spin.end) {
+    drawPage(l.pages[spin.page], 0, t, litIndex(spin, t), -1, false);
+  } else {
+    const blink = t < plan.resultAt && Math.floor((t - spin.end) * 10) % 2 === 0;
+    drawPage(l.pages[spin.page], 0, t, -1, spin.target, blink);
+  }
+  drawPowerUp(t, plan.spins);
+  drawResult(t, plan.result, plan.resultAt);
+  g.restore();
+}
+
+// --- 再生 -----------------------------------------------------------------
+let frameRequest = null, playToken = 0;
+function stop() {
+  playToken++;
+  if (frameRequest) cancelAnimationFrame(frameRequest);
+  frameRequest = null;
+  g.save(); g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, canvas.width, canvas.height); g.restore();
+}
+
+async function prepare(l) {
+  figure = await loadImage(l.image);
+  look = l;
+}
+
+async function play() {
+  stop();
+  const token = playToken;
+  g = setupCanvas(canvas);
+  await prepare(readLook(takeRedemption()));
+  if (token !== playToken) return;
+  const started = performance.now();
+  const step = now => {
+    const t = (now - started) / 1000;
+    drawFrame(t, look);
+    if (t < look.plan.endAt) frameRequest = requestAnimationFrame(step);
+    else stop();
+  };
+  frameRequest = requestAnimationFrame(step);
+}
+
+window.addEventListener("obsSourceActiveChanged", e => {
+  if (e.detail && e.detail.active) play(); else stop();
+});
+window.addEventListener("resize", () => { g = setupCanvas(canvas); });
+
+void 0 && listenRedemptions(() => String(pick("reward", "コマンドルーレット")).split("|"));
+
+const query = new URLSearchParams(location.search);
+document.fonts.load(`100px ${DELA}`).catch(() => {})
+  .then(() => new Promise(r => setTimeout(r, 300)))   // OBS が設定（CSS）を足すのを待つ
+  .then(async () => {
+    if (query.has("t")) {
+      g = setupCanvas(canvas, DESIGN_W, DESIGN_H);
+      await prepare(readLook(null));
+      drawFrame(parseFloat(query.get("t")), look);
+      dumpFrame(canvas);
+    } else if (query.has("autoplay")) {
+      play();
+    }
+  });
+</script>
+<script>
+// 外配信演出：親ページ（index.html）からの合図で再生する（素材をそろえる.ps1 が足した行）
+addEventListener("message", e => {
+  const d = e.data;
+  if (!d || d.type !== "play") return;
+  if (d.redemption && typeof redemptions !== "undefined") redemptions.push(d.redemption);  // オレカ：引き換えた人とセリフ
+  if (typeof play === "function") play(d.text);
+  else if (typeof build === "function") { build(); scheduleClose(); }                     // 戦闘メニュー
+});
+</script>
+</body>
+</html>

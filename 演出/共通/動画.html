@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>動画を重ねる</title>
+<!--
+  外配信演出の共通ページ：動画を、背景を透明にして重ねる。iPhone は透明つき webm を再生できないので、
+  黒や緑の背景の mp4 を WebGL（画面の部品で絵を処理する仕組み）で1コマずつ透明にする。
+
+  アドレスの後ろに付けるもの：
+    src=動画のファイル（このページから見た場所）
+    key=black … 黒を透明に（明るい所ほど濃く出る。光・ハートなど向き）
+        green … 緑を透明に
+        none  … そのまま（透明にしない）
+        stack … 上半分が色・下半分が透明度の mp4（動画を変換する.ps1 が作る）を組み立てる
+    fit=cover（画面いっぱいに切り取り）／contain（全体が入るように）  初期値 contain
+    box=左% 下% 幅% … 画面いっぱいではなく、左下を基準にこの場所・幅で出す（例 box=0 2 46。下% は＋で画面の下へはみ出す）
+    tint=色 tintAt=秒 … その時刻から画面全体に色をかぶせる（例 tint=rgba(112,66,20,0.35) でセピア風）
+    hold=秒 … 動画が終わったあと、最後のコマをこの秒数だけ残す
+    start=秒 … 動画のどこから流すか　len=秒 … 何秒で止めるか（空なら最後まで）
+    autoplay=1 … 読み込んだらすぐ流す（確認用）
+  親ページからは postMessage({type:"play"}) で play() が呼ばれる。音は親ページが鳴らす（動画の音は消してある）。
+-->
+<style>
+html, body { margin: 0; overflow: hidden; background: rgba(0, 0, 0, 0); }
+canvas { position: absolute; inset: 0; width: 100vw; height: 100vh; }
+video { display: none; }
+#tint { position: absolute; inset: 0; opacity: 0; transition: opacity 0.25s; }
+</style>
+</head>
+<body>
+<div id="tint"></div>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+const q = new URLSearchParams(location.search);
+const KEY = q.get("key") || "black", FIT = q.get("fit") || "contain";
+const START = Number(q.get("start") || 0), LEN = Number(q.get("len") || 0);
+const BOX = (q.get("box") || "").split(/\s+/).map(Number);
+const HOLD = Number(q.get("hold") || 0), TINT_AT = Number(q.get("tintAt") || 0);
+const tintEl = document.getElementById("tint");
+if (q.get("tint")) tintEl.style.background = q.get("tint");
+
+const video = document.createElement("video");
+video.src = q.get("src");
+video.muted = true; video.playsInline = true; video.preload = "auto";
+video.setAttribute("playsinline", ""); video.setAttribute("webkit-playsinline", "");
+document.body.appendChild(video);
+
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl", { premultipliedAlpha: false, alpha: true });
+
+const VS = `attribute vec2 p; uniform vec4 box; varying vec2 uv;
+  void main(){ uv = vec2(p.x, 1.0 - p.y); gl_Position = vec4(mix(box.xy, box.zw, p) * 2.0 - 1.0, 0, 1); }`;
+const FS = `precision mediump float; uniform sampler2D t; uniform int mode; varying vec2 uv;
+  void main(){
+    vec4 c = texture2D(t, uv);
+    if (mode == 1) {               // 黒を透明に：一番明るい色の強さを濃さにして、色はその分だけ明るく戻す
+      float m = max(c.r, max(c.g, c.b));
+      float a = smoothstep(0.04, 0.6, m);
+      gl_FragColor = vec4(min(c.rgb / max(m, 0.001) * min(1.0, m * 1.6), 1.0), a);
+    } else if (mode == 2) {        // 緑を透明に：緑が他の色より強い所ほど透明に、緑のにじみも消す
+      float g = c.g - max(c.r, c.b);
+      float a = 1.0 - smoothstep(0.08, 0.25, g);
+      c.g = min(c.g, max(c.r, c.b) + 0.02);
+      gl_FragColor = vec4(c.rgb, a);
+    } else if (mode == 3) {        // 上下に並べた mp4：上の色に、下の明るさを濃さとして付ける
+      vec3 col = texture2D(t, vec2(uv.x, uv.y * 0.5)).rgb;
+      float a = texture2D(t, vec2(uv.x, 0.5 + uv.y * 0.5)).r;
+      gl_FragColor = vec4(col, a);
+    } else gl_FragColor = c;
+  }`;
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 1,1]), gl.STATIC_DRAW);
+const loc = gl.getAttribLocation(prog, "p");
+gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+                      [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+gl.uniform1i(gl.getUniformLocation(prog, "mode"), { black: 1, green: 2, stack: 3 }[KEY] || 0);
+const boxLoc = gl.getUniformLocation(prog, "box");
+gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+let frame = 0, playing = false, started = 0, endedAt = 0;
+function fit() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(innerWidth * dpr); canvas.height = Math.round(innerHeight * dpr);
+}
+function draw() {
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!playing || video.readyState < 2) return;
+  const vw = video.videoWidth, vh = video.videoHeight / (KEY === "stack" ? 2 : 1), cw = canvas.width, ch = canvas.height;
+  if (BOX.length === 3 && BOX.every(isFinite)) {
+    // 左下を基準に、幅を画面の幅の % で
+    const w = BOX[2] / 100, h = w * cw / vw * vh / ch;
+    const x0 = BOX[0] / 100, y0 = -BOX[1] / 100;   // 下% は＋で下へはみ出す
+    gl.uniform4f(boxLoc, x0, y0, x0 + w, y0 + h);
+  } else {
+    const s = FIT === "cover" ? Math.max(cw / vw, ch / vh) : Math.min(cw / vw, ch / vh);
+    const w = vw * s / cw, h = vh * s / ch;
+    gl.uniform4f(boxLoc, (1 - w) / 2, (1 - h) / 2, (1 + w) / 2, (1 + h) / 2);
+  }
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+function loop(now) {
+  if (TINT_AT && (now - started) / 1000 >= TINT_AT) tintEl.style.opacity = 1;
+  if (playing && !endedAt && (video.ended || (LEN && video.currentTime >= START + LEN))) {
+    video.pause(); endedAt = now;
+  }
+  if (endedAt && now - endedAt >= HOLD * 1000) return stop();
+  draw();
+  if (playing) frame = requestAnimationFrame(loop);
+}
+function stop() { playing = false; endedAt = 0; cancelAnimationFrame(frame); video.pause(); tintEl.style.opacity = 0; draw(); }
+function play() {
+  stop();
+  fit();
+  video.currentTime = START;
+  playing = true; started = performance.now();
+  video.play().catch(e => console.error(e));
+  frame = requestAnimationFrame(loop);
+}
+addEventListener("resize", fit);
+addEventListener("message", e => { if (e.data && e.data.type === "play") play(); });
+fit();
+if (q.has("autoplay")) video.addEventListener("canplay", play, { once: true });
+</script>
+</body>
+</html>

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>外配信演出 ログイン</title>
+<style>
+:root { --bg: #f6f7fb; --fg: #1b1d24; --card: #fff; --accent: #9146ff; --muted: #666; }
+@media (prefers-color-scheme: dark) { :root { --bg: #16171c; --fg: #eceef4; --card: #22242c; --muted: #aaa; } }
+body { margin: 0; padding: 16px; background: var(--bg); color: var(--fg); font: 16px/1.7 "Yu Gothic UI", sans-serif; }
+main { max-width: 640px; margin: 0 auto; }
+.card { background: var(--card); border-radius: 12px; padding: 16px; margin: 12px 0; }
+button, a.btn { display: inline-block; padding: 10px 16px; border: 0; border-radius: 8px; background: var(--accent);
+                color: #fff; font: inherit; text-decoration: none; cursor: pointer; }
+textarea { width: 100%; box-sizing: border-box; height: 110px; font: 13px monospace; word-break: break-all; }
+.warn { color: #e0303b; font-weight: bold; }
+small { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+<h1>外配信演出 ログイン</h1>
+<div class="card" id="start">
+  <p>Twitch にログインして、演出ページのアドレスを作ります。</p>
+  <button id="go">Twitch でログイン</button>
+  <p><small>Twitch の画面で「許可」を押すと、ここに戻ってきます。</small></p>
+</div>
+<div class="card" id="done" hidden>
+  <p><b>ログインできました。</b>下のアドレスを、スマホの配信アプリの「Webウィジェット」や OBS の「ブラウザソース」に入れてください。</p>
+  <p class="warn">このアドレスは合言葉入りです。人に見せない・配信に映さないでください。</p>
+  <textarea id="url" readonly></textarea>
+  <p><button id="copy">コピー</button> <a class="btn" id="test" target="_blank">テスト用ボタン付きで開く</a></p>
+  <p><small>期限（約2か月）が切れたら、このページでもう一度ログインしてください。</small></p>
+</div>
+<div class="card" id="err" hidden><p class="warn" id="errText"></p></div>
+</main>
+<script src="config.js"></script>
+<script>
+"use strict";
+const SCOPES = ["moderator:read:followers", "channel:read:subscriptions", "bits:read",
+                "channel:read:redemptions", "user:read:chat"];
+const here = location.origin + location.pathname;
+const base = here.replace(/login\.html$/, "");
+
+function fail(t) { document.getElementById("err").hidden = false; document.getElementById("errText").textContent = t; }
+
+document.getElementById("go").onclick = () => {
+  if (!TWITCH_CLIENT_ID) return fail("config.js に Client ID が入っていません。");
+  const state = crypto.getRandomValues(new Uint32Array(2)).join("-");
+  sessionStorage.setItem("gai-state", state);
+  const q = new URLSearchParams({ client_id: TWITCH_CLIENT_ID, redirect_uri: here, response_type: "token",
+                                  scope: SCOPES.join(" "), state, force_verify: "true" });
+  location.href = "https://id.twitch.tv/oauth2/authorize?" + q;
+};
+
+const h = new URLSearchParams(location.hash.slice(1));
+if (h.get("error") || new URLSearchParams(location.search).get("error")) {
+  fail("ログインできませんでした: " + (h.get("error_description") || new URLSearchParams(location.search).get("error_description") || ""));
+} else if (h.get("access_token")) {
+  let ok = true;
+  try { ok = h.get("state") === sessionStorage.getItem("gai-state"); } catch (e) {}
+  history.replaceState(null, "", here);   // アドレス欄から合言葉を消す
+  if (!ok) fail("ログインの確認に失敗しました。もう一度やり直してください。");
+  else {
+    const url = base + "#token=" + h.get("access_token");
+    document.getElementById("start").hidden = true;
+    document.getElementById("done").hidden = false;
+    document.getElementById("url").value = url;
+    document.getElementById("test").href = base + "?panel=1#token=" + h.get("access_token");
+    document.getElementById("copy").onclick = () => navigator.clipboard.writeText(url).then(
+      () => document.getElementById("copy").textContent = "コピーしました");
+  }
+}
+</script>
+</body>
+</html>

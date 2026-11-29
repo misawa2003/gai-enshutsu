@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>戦闘メニュー</title>
+<!--
+  怪盗風の戦闘メニュー（配信に重ねる飾り）。1920x1080・背景は透明。
+  絵は使わず、帯・文字・記号をすべてこのページで描く。
+  文字・記号・場所・大きさは、OBS が足す CSS（--menu-…）で受け取る。
+  ブラウザで試すとき: メニュー.html?m2=TALK&s2=雑談する&still=1&bg=1
+    m1〜m5 大きい文字 / s1〜s5 小さい文字 / i1〜i5 記号（△ □ ○ × ＋ か好きな1文字）
+    place="大きさ% 横% 縦%"（例 place=90 40 52）/ seconds=5 出ている秒数（消える前に引っこむ）
+    still=1 動きなし / bg=1 見本用の背景
+    画面の大きさが 1920x1080 でなくても、同じ割合で描く
+-->
+<style>
+@font-face { font-family: "Dela"; src: url("素材/DelaGothicOne-Regular.ttf"); }
+html, body { margin: 0; width: 100vw; height: 100vh; overflow: hidden; background: transparent; }
+body.bg { background: linear-gradient(135deg, #24505f, #6f8650 60%, #b9a36a); }
+#menu { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.item { position: absolute; width: 0; height: 0; }
+.rot { position: absolute; top: 0; white-space: nowrap; }
+.right .rot { left: 0; transform-origin: 0 50%; }
+.left .rot { right: 0; transform-origin: 100% 50%; }
+.pop { position: relative; }
+.right .pop { transform-origin: 0 50%; }
+.left .pop { transform-origin: 100% 50%; }
+.slab, .red { position: absolute; top: -14px; bottom: -12px; }
+.right .slab, .right .red { left: -150px; right: -46px; }
+.left .slab, .left .red { left: -46px; right: -150px; }
+.slab { background: #0a0a0a; }
+.red { background: #e2001a; }
+.right .red { transform: translate(34px, -20px) rotate(-3.5deg); transform-origin: 0 50%; }
+.left .red { transform: translate(-34px, -20px) rotate(3.5deg); transform-origin: 100% 50%; }
+.body { position: relative; display: flex; align-items: center; gap: 14px; }
+.right .body { margin-left: -46px; }
+.left .body { margin-right: -46px; flex-direction: row-reverse; }
+.icon { flex: none; width: 84px; height: 84px; border-radius: 50%; background: #0a0a0a;
+  box-shadow: 0 0 0 4px #fff, 0 0 0 9px #0a0a0a; display: flex; align-items: center; justify-content: center;
+  color: #fff; font: 46px/1 "Dela", sans-serif; }
+.icon svg { width: 56px; height: 56px; }
+.words { display: flex; flex-direction: column; }
+.left .words { align-items: flex-end; }
+.main { color: #fff; line-height: 1; font-size: calc(112px * var(--size, 1)); padding: 4px 0 0; }
+.main span { display: inline-block; line-height: .92; }
+.main .inv { background: #fff; color: #0a0a0a; padding: 0 .07em; margin: 0 .04em; }
+.main .gap { width: .32em; }
+.sub { color: #fff; font: 700 34px/1.25 "BIZ UDPGothic", "Yu Gothic UI", "Meiryo", sans-serif;
+  letter-spacing: .02em; margin: 6px 0 2px 26px; transform: rotate(3deg) skewX(-8deg); transform-origin: 0 50%; }
+.left .sub { margin: 6px 26px 2px 0; transform: rotate(-3deg) skewX(8deg); transform-origin: 100% 50%; }
+
+/* 出るとき：中心から飛び出す。出たあと：紙を切り抜いたように帯がかくかく動く */
+@keyframes pop { 0% { transform: scale(0); } 70% { transform: scale(1.12); } 100% { transform: scale(1); } }
+@keyframes wob {
+  0% { transform: rotate(-.5deg); } 34% { transform: translate(2px, -1px) rotate(.5deg); }
+  67% { transform: translate(-1px, 2px) rotate(-.1deg); } 100% { transform: rotate(-.5deg); }
+}
+.pop { animation: pop .22s cubic-bezier(.2, .9, .3, 1) both; animation-delay: calc(var(--n) * 45ms); }
+.slab { animation: wob .75s steps(1, end) infinite; animation-delay: calc(var(--n) * -170ms); }
+/* 消えるとき：中心へ引っこむ（OBS が外す少し前に始める） */
+@keyframes shut { 0% { transform: scale(1); } 30% { transform: scale(1.08); } 100% { transform: scale(0); } }
+#menu.closing .pop { animation: shut .2s cubic-bezier(.5, 0, .9, .4) both; animation-delay: calc(var(--n) * 30ms); }
+body.still .pop, body.still .slab { animation: none; }
+</style>
+</head>
+<body>
+<div id="menu"></div>
+<script>
+// 5つの置き場所。at は中心から見た記号の場所、rot は傾き、size は文字の大きさ、z は重なりの順、cut は帯の形
+const SLOTS = [
+  { side: "left",  at: [-180, -106], rot: -6,  size: 1.08, red: false, z: 5,
+    cut: "0% 4%, 78% 14%, 100% 46%, 86% 100%, 3% 92%" },
+  { side: "right", at: [240, -200],  rot: -22, size: 1.0,  red: true,  z: 1,
+    cut: "0% 66%, 15% 24%, 100% 0%, 97% 100%, 12% 95%" },
+  { side: "right", at: [70, -50],    rot: -4,  size: 0.84, red: false, z: 4,
+    cut: "0% 40%, 14% 6%, 98% 0%, 100% 92%, 16% 100%" },
+  { side: "right", at: [390, 10],    rot: 6,   size: 1.0,  red: true,  z: 2,
+    cut: "0% 30%, 16% 2%, 100% 8%, 96% 100%, 13% 94%" },
+  { side: "right", at: [210, 116],   rot: 24,  size: 1.0,  red: false, z: 3,
+    cut: "0% 22%, 13% 0%, 97% 6%, 100% 100%, 15% 90%" },
+];
+const DEFAULTS = [
+  { main: "GUN",     sub: "銃を構える",     icon: "＋" },
+  { main: "PERSONA", sub: "スキルを使う",   icon: "△" },
+  { main: "ITEM",    sub: "アイテムを使う", icon: "□" },
+  { main: "SWORD",   sub: "近接武器で攻撃", icon: "○" },
+  { main: "GUARD",   sub: "防御する",       icon: "×" },
+];
+const FONTS = [
+  ['Impact, "Dela", sans-serif', 400], ['Impact, "Dela", sans-serif', 400],
+  ['"Arial Black", "Dela", sans-serif', 400], ['"Arial Black", "Dela", sans-serif', 400],
+  ['"Dela", sans-serif', 400], ['Georgia, "Dela", serif', 700],
+];
+const SHAPES = {
+  triangle: { keys: "△▲", svg: '<path d="M28 8 L50 46 H6 Z" fill="none" stroke="#39d2dc" stroke-width="6" stroke-linejoin="round"/>' },
+  square:   { keys: "□■", svg: '<rect x="10" y="10" width="36" height="36" fill="none" stroke="#f08ccb" stroke-width="6"/>' },
+  circle:   { keys: "○●◯〇", svg: '<circle cx="28" cy="28" r="19" fill="none" stroke="#f0484e" stroke-width="6"/>' },
+  cross:    { keys: "×✕✖xX", svg: '<path d="M11 11 L45 45 M45 11 L11 45" fill="none" stroke="#6e94f2" stroke-width="7" stroke-linecap="round"/>' },
+  dpad:     { keys: "＋+✚十", svg: '<g fill="#fff"><rect x="21" y="3" width="14" height="15" rx="3"/><rect x="21" y="38" width="14" height="15" rx="3"/><rect x="3" y="21" width="15" height="14" rx="3"/><rect x="38" y="21" width="15" height="14" rx="3"/></g>' },
+};
+
+// 大きさ（%）・中心の横（%）・縦（%）。読めなければ初期の場所
+const PLACE = [90, 40, 52];
+function placeOf(text) {
+  const n = text.split(/\s+/).map(Number);
+  return n.length === 3 && n.every(Number.isFinite) ? n : PLACE;
+}
+
+function readSettings() {
+  const query = new URLSearchParams(location.search);
+  const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const unquote = s => s.replace(/^["']|["']$/g, "").replace(/\\(.)/g, "$1");
+  // 「なし」と書くと、その項目・記号を出さない（空だと初期の文字に戻るため）
+  const pick = (q, v, fallback) => {
+    const value = query.get(q) ?? unquote(css(v));
+    return value === "" ? fallback : (value === "なし" ? "" : value);
+  };
+  return {
+    place: placeOf(pick("place", "--menu-place", "")),
+    seconds: parseFloat(pick("seconds", "--menu-seconds", "0")) || 0,
+    still: query.get("still") === "1", bg: query.get("bg") === "1",
+    items: DEFAULTS.map((d, i) => ({
+      main: pick("m" + (i + 1), "--menu-main" + (i + 1), d.main),
+      sub: pick("s" + (i + 1), "--menu-sub" + (i + 1), d.sub),
+      icon: pick("i" + (i + 1), "--menu-icon" + (i + 1), d.icon),
+    })),
+  };
+}
+
+// 同じ文字なら毎回同じ見た目になる乱数
+function random(seed) {
+  return () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+}
+
+// 1文字ずつ、フォント・大きさ・傾きを変える。ときどき白黒を逆にする（切り貼りの文字のように）
+function cutLetters(text, slot) {
+  const main = document.createElement("div");
+  main.className = "main";
+  const rand = random(slot * 7919 + text.length * 131 + (text.codePointAt(0) || 0));
+  let sinceInv = 2;
+  [...text].forEach((ch, i) => {
+    const span = document.createElement("span");
+    if (/\s/.test(ch)) { span.className = "gap"; main.append(span); return; }
+    const wide = ch.codePointAt(0) > 0x2000;            // かな・漢字は太い日本語フォントだけ
+    const [family, weight] = wide ? ['"Dela", sans-serif', 400] : FONTS[Math.floor(rand() * FONTS.length)];
+    const size = (i === 0 ? 1.2 : 0.92 + rand() * 0.22) * (wide ? 0.8 : 1);
+    const tilt = (rand() * 2 - 1) * (wide ? 4 : 7);
+    const lift = (rand() * 2 - 1) * 5;
+    const inv = i > 0 && sinceInv >= 2 && rand() < 0.3;
+    sinceInv = inv ? 0 : sinceInv + 1;
+    if (inv) span.className = "inv";
+    span.textContent = ch;
+    span.style.cssText = `font-family:${family};font-weight:${weight};font-size:${size.toFixed(2)}em;` +
+      `transform:rotate(${tilt.toFixed(1)}deg) translateY(${lift.toFixed(1)}%)`;
+    main.append(span);
+  });
+  return main;
+}
+
+function iconOf(text) {
+  const icon = document.createElement("div");
+  icon.className = "icon";
+  const shape = Object.values(SHAPES).find(s => text.length === 1 && s.keys.includes(text));
+  if (shape) icon.innerHTML = `<svg viewBox="0 0 56 56">${shape.svg}</svg>`;
+  else icon.textContent = [...text].slice(0, 2).join("");
+  return icon;
+}
+
+function build() {
+  const s = readSettings();
+  document.body.classList.toggle("still", s.still);
+  document.body.classList.toggle("bg", s.bg);
+  const menu = document.getElementById("menu");
+  menu.replaceChildren();
+  menu.classList.remove("closing");
+  const fit = innerWidth / 1920;   // 1920x1080 の画面で作った大きさを、今の画面に合わせる
+  const [size, px, py] = s.place;
+  menu.style.transform = `translate(${px / 100 * innerWidth}px, ${py / 100 * innerHeight}px) scale(${size / 100 * fit})`;
+  let shown = 0;
+  const built = [];
+  s.items.forEach((it, i) => {
+    if (!it.main) return;
+    const slot = SLOTS[i];
+    const item = document.createElement("div");
+    item.className = "item " + slot.side;
+    item.style.cssText = `left:${slot.at[0]}px;top:${slot.at[1]}px;z-index:${slot.z};--size:${slot.size};--n:${shown++}`;
+    built[i] = { item, body: null };
+    const rot = document.createElement("div");
+    rot.className = "rot";
+    rot.style.transform = `translateY(-50%) rotate(${slot.rot}deg)`;
+    const pop = document.createElement("div");
+    pop.className = "pop";
+    const cut = `clip-path:polygon(${slot.cut})`;
+    if (slot.red) pop.insertAdjacentHTML("beforeend", `<div class="red" style="${cut}"></div>`);
+    pop.insertAdjacentHTML("beforeend", `<div class="slab" style="${cut}"></div>`);
+    const body = document.createElement("div");
+    body.className = "body";
+    if (it.icon) body.append(iconOf(it.icon)); else body.style.margin = "0";
+    const words = document.createElement("div");
+    words.className = "words";
+    words.append(cutLetters(it.main, i));
+    if (it.sub) { const sub = document.createElement("div"); sub.className = "sub"; sub.textContent = it.sub; words.append(sub); }
+    body.append(words);
+    pop.append(body);
+    rot.append(pop);
+    item.append(rot);
+    menu.append(item);
+    built[i].body = body;
+  });
+  // 4つ目は、3つ目の文字が終わった所から始める（文字を長くしても重ならないように）
+  if (built[2] && built[3]) {
+    const end = SLOTS[2].at[0] + built[2].body.offsetWidth + 70;
+    built[3].item.style.left = Math.max(SLOTS[3].at[0], end) + "px";
+  }
+}
+// OBS が設定（CSS）を足すのを少し待ってから描く。画面の大きさが変わったら描き直す
+document.fonts.ready.then(() => setTimeout(build, 300));
+window.addEventListener("resize", build);
+// 出すたびに、飛び出す動きを頭から見せる
+// 消える 0.4秒前に、引っこむ動きを始める（OBS が外すころに動き終わる）
+const CLOSE_EARLY = 400;
+let closeTimer;
+function scheduleClose() {
+  clearTimeout(closeTimer);
+  const seconds = readSettings().seconds;
+  if (seconds > 0) {
+    closeTimer = setTimeout(() => document.getElementById("menu").classList.add("closing"),
+      Math.max(0, seconds * 1000 - CLOSE_EARLY));
+  }
+}
+window.addEventListener("obsSourceActiveChanged", e => {
+  clearTimeout(closeTimer);
+  if (e.detail && e.detail.active) { build(); scheduleClose(); }
+});
+</script>
+<script>
+// 外配信演出：親ページ（index.html）からの合図で再生する（素材をそろえる.ps1 が足した行）
+addEventListener("message", e => {
+  const d = e.data;
+  if (!d || d.type !== "play") return;
+  if (d.redemption && typeof redemptions !== "undefined") redemptions.push(d.redemption);  // オレカ：引き換えた人とセリフ
+  if (typeof play === "function") play(d.text);
+  else if (typeof build === "function") { build(); scheduleClose(); }                     // 戦闘メニュー
+});
+</script>
+</body>
+</html>

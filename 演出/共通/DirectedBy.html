@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Directed by（外配信版）</title>
+<!--
+  家の版：画面を撮って白黒で止め、ゆっくり寄りながら「Directed by ROBERT B. WEIDE」を出す（10.1秒）。
+  外配信版：下の映像は止められないので、暗い灰色をかぶせて文字を出す（時間割・文字は家と同じ）。音は親ページが鳴らす。
+  アドレスで変えられるもの： c1=上の小さい文字  c2=下の大きい文字  shade=かぶせる暗さ（0〜1、初期値 0.55）
+-->
+<style>
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: rgba(0, 0, 0, 0); }
+#shade { position: absolute; inset: 0; background: #1a1a1a; opacity: 0; transition: opacity 0.4s; }
+.card { position: absolute; left: 0; right: 0; text-align: center; color: #fff; font-family: "Times New Roman", Times, serif;
+        opacity: 0; transition: opacity 0.5s; -webkit-text-stroke: 0.04em rgba(0, 0, 0, 0.55); paint-order: stroke fill; }
+#c1 { top: 45.7%; transform: translateY(-50%); font-size: min(5vh, 3.3vw); }
+#c2 { top: 54.3%; transform: translateY(-50%); font-size: min(10vh, 6.6vw); }
+</style>
+</head>
+<body>
+<div id="shade"></div>
+<div class="card" id="c1"></div>
+<div class="card" id="c2"></div>
+<script>
+"use strict";
+const q = new URLSearchParams(location.search);
+const TOTAL = 10.1, CARD_IN = 0.6, CARD_OUT = 9.5;
+document.getElementById("c1").textContent = q.get("c1") || "Directed by";
+document.getElementById("c2").textContent = q.get("c2") || "ROBERT B. WEIDE";
+const shade = document.getElementById("shade"), cards = document.querySelectorAll(".card");
+let timers = [];
+function set(op, cardOp) { shade.style.opacity = op; cards.forEach(c => c.style.opacity = cardOp); }
+function stop() { timers.forEach(clearTimeout); timers = []; set(0, 0); }
+function play() {
+  stop();
+  const shadeOp = Number(q.get("shade") || 0.55);
+  timers.push(setTimeout(() => set(shadeOp, 0), 0));
+  timers.push(setTimeout(() => set(shadeOp, 1), CARD_IN * 1000));
+  timers.push(setTimeout(() => set(shadeOp, 0), CARD_OUT * 1000));
+  timers.push(setTimeout(() => set(0, 0), (TOTAL - 0.4) * 1000));
+}
+addEventListener("message", e => { if (e.data && e.data.type === "play") play(); });
+if (q.has("autoplay")) play();
+</script>
+</body>
+</html>

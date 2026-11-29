@@ -1,0 +1,1162 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>パチンコ演出</title>
+<!--
+  パチンコ演出.lua が OBS の中で読み込むページ。
+  当たりかはずれか、出す文字は、OBS が足す CSS（--pachi-…）で受け取る。
+
+  確認用に、アドレスの後ろへ次を付けて開ける:
+    ?result=hit&t=3.0     … 3.0秒のコマを描いて、画像の文字列としてページに書き出す
+    ?result=hit&autoplay=1 … すぐに再生
+  文字も text= tame= logo= banner= で変えられる。当たりの種類は style=（original / sozai / gift / combo）。
+-->
+<style>
+@font-face { font-family: "Dela"; src: url("素材/DelaGothicOne-Regular.ttf"); }
+@font-face { font-family: "Maru"; src: url("素材/MPLUSRounded1c-Black.ttf"); }
+html, body { margin: 0; overflow: hidden; background: rgba(0, 0, 0, 0); }
+canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+"use strict";
+
+// 演出の長さ（秒）。パチンコ演出.lua の DURATION と同じにする（テストで確かめている）
+// 当たりの種類：original（今の演出）/ sozai（素材版）/ gift（依頼品の動画）/ combo（先バレ→暗転→依頼品）
+const DURATION = { hit: 11.2, hit_sozai: 12.0, hit_gift: 12.0, hit_combo: 11.2, miss: 9.0 };
+const HIT_STYLES = ["original", "sozai", "gift", "combo"];
+const DESIGN_W = 1920, DESIGN_H = 1080;
+const DELA = '"Dela", "Yu Gothic UI", sans-serif';
+const MARU = '"Maru", "Yu Gothic UI", sans-serif';
+
+// 時間割（秒）。参考：虹の光 → 暗転 → 氷の文字 → PUSH → ロゴ → 1文字ずつ → 当たり画面
+const T = {
+  burstEnd: 0.35,   // 虹色の光が消え始める
+  flareEnd: 0.9,    // 十字の光が消える
+  pass1: 1.7,       // 暗転のあと、氷の1文字目
+  pass2: 2.1,       // 氷の2文字目
+  both: 2.45,       // 氷の文字がそろう
+  burst2: 2.6,      // 白い爆発
+  push: 2.8,        // PUSH ボタンの場面
+  press: 4.6,       // ボタンが押される
+  logo: 4.8,        // ネオンのロゴ
+  chars: 5.95,      // 当たりの文字が1文字ずつ
+  flash: 6.95,      // 白く光る
+  final: 7.15,      // 当たり画面
+  whiteOut: 10.6,   // 白くなって終わる
+};
+
+const canvas = document.getElementById("stage");
+const ctx = canvas.getContext("2d");
+
+// ---------- 小さな道具 ----------
+
+const clamp = (v, a = 0, b = 1) => Math.min(Math.max(v, a), b);
+const lerp = (a, b, k) => a + (b - a) * k;
+const progress = (t, start, end) => clamp((t - start) / (end - start));
+const easeOut = k => 1 - Math.pow(1 - k, 3);
+const easeIn = k => k * k * k;
+const easeOutBack = k => 1 + 2.7 * Math.pow(k - 1, 3) + 1.7 * Math.pow(k - 1, 2);
+
+function makeRandom(seed) {
+  return () => {
+    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
+    let r = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    r = r + Math.imul(r ^ r >>> 7, 61 | r) ^ r;
+    return ((r ^ r >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function makeCanvas(w, h) {
+  const c = document.createElement("canvas");
+  c.width = Math.ceil(w); c.height = Math.ceil(h);
+  return c;
+}
+
+function cover(color) {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.restore();
+}
+
+function drawCentered(img, x, y, scale = 1, alpha = 1, rotate = 0) {
+  if (alpha <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(x, y);
+  ctx.rotate(rotate);
+  ctx.scale(scale, scale);
+  ctx.drawImage(img, -img.width / 2, -img.height / 2);
+  ctx.restore();
+}
+
+// 文字の形だけの白い型を作る
+function textMask(text, font, size, pad) {
+  const m = makeCanvas(1, 1).getContext("2d");
+  m.font = `${size}px ${font}`;
+  const w = m.measureText(text).width;
+  const c = makeCanvas(w + pad * 2, size * 1.25 + pad * 2);
+  const g = c.getContext("2d");
+  g.font = `${size}px ${font}`;
+  g.textAlign = "center"; g.textBaseline = "middle";
+  return { c, g, x: c.width / 2, y: c.height / 2 + size * 0.04 };
+}
+
+// 型の上に色を乗せた画像を作る（型の形で切り抜く）
+function tinted(mask, paint) {
+  const c = makeCanvas(mask.width, mask.height);
+  const g = c.getContext("2d");
+  paint(g, c.width, c.height);
+  g.globalCompositeOperation = "destination-in";
+  g.drawImage(mask, 0, 0);
+  return c;
+}
+
+// ---------- 設定 ----------
+
+function readSettings() {
+  const query = new URLSearchParams(location.search);
+  const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const unquote = s => s.replace(/^["']|["']$/g, "").replace(/\\(.)/g, "$1");
+  const pick = (q, v, fallback) => query.get(q) || unquote(css(v)) || fallback;
+  const result = pick("result", "--pachi-result", "hit") === "miss" ? "miss" : "hit";
+  const style = pick("style", "--pachi-style", "original");
+  return {
+    result,
+    style: HIT_STYLES.includes(style) ? style : "original",
+    text: pick("text", "--pachi-text", result === "miss" ? "ざんねん…" : "大当り"),
+    tame: pick("tame", "--pachi-tame", "推せ"),
+    logo: pick("logo", "--pachi-logo", "l4zur1_"),
+    banner: pick("banner", "--pachi-banner", "ありがとうございます"),
+  };
+}
+
+// 自分の絵（なくても動く）
+const images = {};
+for (const [key, file] of [["chara", "素材/キャラ.png"], ["art", "素材/当たり絵.png"]]) {
+  const img = new Image();
+  img.onload = () => { images[key] = img; };
+  img.src = file;
+}
+
+// ---------- もらった素材の動画 ----------
+
+const CLIP_FILES = {
+  glass: "素材/動画/ガラス.webm",        // ヒビが入って割れるガラス（黒い所は透ける）
+  cutin: "素材/動画/虹カットイン.mp4",   // 虹色の光のカットイン
+  rainbow: "素材/動画/虹背景.mp4",       // 大当りの虹の背景
+  gift: "素材/動画/依頼品.webm",         // 依頼品：MEMBER GIFT → 大客襲来
+  giftLate: "素材/動画/依頼品_後半.webm", // 依頼品の 2.4秒から（白い光 → 大客襲来）
+};
+// 素材版の時間割（秒）
+const G = {
+  glass: 0.2,     // ガラスの動画が始まる（ヒビ 0.5・2.0秒、白くなっていき 6.5秒で割れる）
+  crt: 6.3,       // はずれ：割れる寸前にブラウン管が消える
+  shatter: 6.5,   // 当たり：ガラスが割れる
+  senbare: 1.6,   // 先バレ→依頼品：「ポキューン！」で暗転してから、依頼品が始まる
+  rainbow: 7.3,   // 当たり：虹の背景と大当りの文字
+  text: 7.0,      // はずれ：「ざんねん…」
+};
+// 種類ごとの動画の出番：at 秒に頭から流す（until 秒で止める）
+// OBS では動画の途中へ飛ぶ（シーク）が効かなかったので、途中から使う動画は別のファイルにしてある
+const PLAN = {
+  sozai: [{ clip: "glass", at: G.glass }, { clip: "cutin", at: G.shatter }, { clip: "rainbow", at: G.rainbow }],
+  gift: [{ clip: "gift", at: 0 }],
+  combo: [{ clip: "giftLate", at: G.senbare }],
+  miss: [{ clip: "glass", at: G.glass, until: G.crt }],
+};
+const clips = {};
+
+function planOf(s) {
+  return s.result === "miss" ? PLAN.miss : PLAN[s.style] || [];
+}
+
+function durationOf(s) {
+  return DURATION[s.result === "hit" && s.style !== "original" ? "hit_" + s.style : s.result];
+}
+
+function clip(name) {
+  if (!clips[name]) {
+    const v = document.createElement("video");
+    v.muted = true; v.playsInline = true; v.preload = "auto";
+    v.src = CLIP_FILES[name];
+    clips[name] = v;
+  }
+  return clips[name];
+}
+
+// 再生の前に、使う動画を頭出ししておく（一度流した動画は読み込み直して頭に戻す）
+function cueClips(s) {
+  return planOf(s).map(p => {
+    const v = clip(p.clip);
+    v.pause();
+    if (v.currentTime > 0.05 || v.ended) v.load();
+    return { ...p, v, started: false, stopped: false };
+  });
+}
+
+function runClips(cued, t) {
+  for (const c of cued) {
+    if (!c.started && t >= c.at) { c.started = true; c.v.play().catch(() => {}); }
+    if (c.until !== undefined && !c.stopped && t >= c.until) { c.stopped = true; c.v.pause(); }
+  }
+}
+
+// 確認用（?t=）：動画をその時刻のコマに合わせる
+function seekClips(s, t) {
+  return Promise.all(planOf(s).filter(p => t >= p.at).map(p => new Promise(done => {
+    const v = clip(p.clip);
+    const target = Math.min(t, p.until ?? t) - p.at;
+    const go = () => { v.addEventListener("seeked", done, { once: true }); v.currentTime = target; };
+    if (v.readyState >= 1) go(); else v.addEventListener("loadedmetadata", go, { once: true });
+  })));
+}
+
+function drawClip(name, alpha = 1, x = 0, y = 0, w = DESIGN_W, h = DESIGN_H) {
+  const v = clips[name];
+  if (!v || v.readyState < 2 || alpha <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(v, x, y, w, h);
+  ctx.restore();
+}
+
+// ---------- 素材を先に作る ----------
+
+// 氷（クリスタル）の文字。三角の面を青の濃淡で敷き詰め、白と紺のふちを付ける
+function crystalChar(ch, size) {
+  const pad = size * 0.2;
+  const shape = textMask(ch, MARU, size, pad);
+  shape.g.fillStyle = "#fff";
+  shape.g.fillText(ch, shape.x, shape.y);
+  const W = shape.c.width, H = shape.c.height;
+
+  const rnd = makeRandom(ch.codePointAt(0));
+  const facets = tinted(shape.c, (g, w, h) => {
+    const step = size / 8;
+    const cols = Math.ceil(w / step) + 1, rows = Math.ceil(h / step) + 1;
+    const pts = [];
+    for (let j = 0; j <= rows; j++) for (let i = 0; i <= cols; i++) {
+      pts.push([(i + (rnd() - 0.5) * 0.8) * step, (j + (rnd() - 0.5) * 0.8) * step]);
+    }
+    const at = (i, j) => pts[j * (cols + 1) + i];
+    for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+      const quad = [at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1)];
+      for (const tri of [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]]) {
+        const cy = (tri[0][1] + tri[1][1] + tri[2][1]) / 3 / h;
+        // 面ごとの明るさをはっきり変えて、カットした氷のように見せる
+        const roll = rnd();
+        const light = roll < 0.12 ? 92 : roll < 0.3 ? 22 + rnd() * 10 : 40 + rnd() * 40 - cy * 12;
+        g.fillStyle = `hsl(${194 + rnd() * 16},${80 + rnd() * 20}%,${light}%)`;
+        g.beginPath(); g.moveTo(...tri[0]); g.lineTo(...tri[1]); g.lineTo(...tri[2]); g.closePath();
+        g.fill(); g.strokeStyle = g.fillStyle; g.lineWidth = 1; g.stroke();
+      }
+    }
+    const gloss = g.createLinearGradient(0, 0, w * 0.4, h);
+    gloss.addColorStop(0, "rgba(255,255,255,0.55)");
+    gloss.addColorStop(0.45, "rgba(255,255,255,0)");
+    gloss.addColorStop(1, "rgba(120,220,255,0.25)");
+    g.fillStyle = gloss; g.fillRect(0, 0, w, h);
+  });
+
+  const out = makeCanvas(W, H);
+  const o = out.getContext("2d");
+  o.lineJoin = "round"; o.textAlign = "center"; o.textBaseline = "middle";
+  o.font = `${size}px ${MARU}`;
+  // 奥行き（右下へずらして重ねる）
+  const depth = Math.round(size * 0.07);
+  for (let i = depth; i > 0; i--) {
+    o.fillStyle = i === depth ? "#020814" : `hsl(214,70%,${8 + (depth - i) * 0.6}%)`;
+    o.strokeStyle = o.fillStyle; o.lineWidth = size * 0.1;
+    o.strokeText(ch, shape.x + i * 0.55, shape.y + i);
+  }
+  o.strokeStyle = "#04122e"; o.lineWidth = size * 0.11; o.strokeText(ch, shape.x, shape.y);
+  o.strokeStyle = "#ffffff"; o.lineWidth = size * 0.055; o.strokeText(ch, shape.x, shape.y);
+  o.strokeStyle = "#0a2f66"; o.lineWidth = size * 0.018; o.strokeText(ch, shape.x, shape.y);
+  o.drawImage(facets, 0, 0);
+  return out;
+}
+
+// 虹色の文字（1文字ずつ飛んでくる場面）
+function rainbowChar(ch, size) {
+  const shape = textMask(ch, DELA, size, size * 0.2);
+  const g = shape.g;
+  g.lineJoin = "round";
+  g.strokeStyle = "#000"; g.lineWidth = size * 0.2; g.strokeText(ch, shape.x, shape.y);
+  g.strokeStyle = "#fff"; g.lineWidth = size * 0.1; g.strokeText(ch, shape.x, shape.y);
+  const top = shape.y - size * 0.5, bottom = shape.y + size * 0.5;
+  const rb = g.createLinearGradient(0, top, 0, bottom);
+  ["#fff200", "#3dff4a", "#14d9ff", "#3b5bff", "#ff2bd6", "#ff2b2b"].forEach((c, i, a) => rb.addColorStop(i / (a.length - 1), c));
+  g.fillStyle = rb; g.fillText(ch, shape.x, shape.y);
+  g.globalCompositeOperation = "source-atop";
+  const gl = g.createLinearGradient(0, top, 0, shape.y);
+  gl.addColorStop(0, "rgba(255,255,255,0.6)"); gl.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = gl; g.fillRect(0, top, shape.c.width, size * 0.5);
+  return shape.c;
+}
+
+// パチンコの当たり文字：金の立体ぶち＋虹色
+function goldChar(ch, size) {
+  const pad = size * 0.3;
+  const shape = textMask(ch, DELA, size, pad);
+  const g = shape.g;
+  g.lineJoin = "round";
+  const x = shape.x, y = shape.y;
+  const gold = (y0, y1) => {
+    const gr = g.createLinearGradient(0, y0, 0, y1);
+    [["#fffbd0", 0], ["#ffd84a", 0.25], ["#b87a00", 0.5], ["#ffe98a", 0.7], ["#8a5200", 1]].forEach(([c, k]) => gr.addColorStop(k, c));
+    return gr;
+  };
+  // 奥行き
+  const depth = Math.round(size * 0.09);
+  for (let i = depth; i > 0; i--) {
+    g.strokeStyle = i === depth ? "#1a0d00" : `hsl(38,90%,${14 + (depth - i) * 1.5}%)`;
+    g.lineWidth = size * 0.3;
+    g.strokeText(ch, x + i * 0.7, y + i);
+  }
+  g.strokeStyle = "#1a0d00"; g.lineWidth = size * 0.32; g.strokeText(ch, x, y);
+  g.strokeStyle = gold(y - size * 0.62, y + size * 0.62); g.lineWidth = size * 0.26; g.strokeText(ch, x, y);
+  g.strokeStyle = "#ffffff"; g.lineWidth = size * 0.165; g.strokeText(ch, x, y);
+  g.strokeStyle = "#111"; g.lineWidth = size * 0.12; g.strokeText(ch, x, y);
+  g.strokeStyle = gold(y - size * 0.5, y + size * 0.5); g.lineWidth = size * 0.075; g.strokeText(ch, x, y);
+  const rb = g.createLinearGradient(x - size * 0.4, y - size * 0.5, x + size * 0.3, y + size * 0.55);
+  ["#ff2bd6", "#ffef00", "#2bff5a", "#19d3ff", "#5a3bff", "#ff2b6a"].forEach((c, i, a) => rb.addColorStop(i / (a.length - 1), c));
+  g.fillStyle = rb; g.fillText(ch, x, y);
+  g.globalCompositeOperation = "source-atop";
+  const gl = g.createLinearGradient(0, y - size * 0.5, 0, y);
+  gl.addColorStop(0, "rgba(255,255,255,0.55)"); gl.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = gl; g.fillRect(0, y - size * 0.55, shape.c.width, size * 0.55);
+  // 光の帯を乗せるための型
+  const mask = makeCanvas(shape.c.width, shape.c.height);
+  const mg = mask.getContext("2d");
+  mg.drawImage(shape.c, 0, 0);
+  return { image: shape.c, mask };
+}
+
+// ネオンのロゴ。cool=青紫、warm=赤黄緑
+function neonLogo(text, warm) {
+  let size = 300;
+  const probe = makeCanvas(1, 1).getContext("2d");
+  probe.font = `${size}px ${DELA}`;
+  size = Math.min(size, size * 1250 / probe.measureText(text).width);
+  const shape = textMask(text, DELA, size, 260);
+  const g = shape.g;
+  const W = shape.c.width, H = shape.c.height, x = shape.x, y = shape.y;
+  g.font = `${size}px ${DELA}`;
+  const half = g.measureText(text).width / 2;
+  const colors = warm ? ["#ff3b1f", "#ffd21f", "#2bff6a", "#ff3b1f"] : ["#29f3ff", "#8a5bff", "#ff4be0", "#29f3ff"];
+  const grad = g.createLinearGradient(x - W * 0.4, 0, x + W * 0.4, 0);
+  colors.forEach((c, i) => grad.addColorStop(i / (colors.length - 1), c));
+  g.lineJoin = "round"; g.lineCap = "round";
+
+  // 左右対称のトゲ飾り
+  const wings = makeRandom(warm ? 5 : 3);
+  const spikes = [];
+  for (let i = 0; i < 9; i++) {
+    const ang = (wings() - 0.5) * 1.1;
+    const len = 100 + wings() * 160;
+    spikes.push([ang, len, 0.3 + wings() * 0.5]);
+  }
+  // 飾りは文字の左右の端から外へ伸ばし、文字には重ねない
+  const drawSpikes = () => {
+    for (const side of [-1, 1]) for (const [ang, len, bend] of spikes) {
+      const sx = x + side * (half + 30), sy = y + Math.sin(ang) * size * 0.3;
+      const ex = sx + side * Math.cos(ang) * len, ey = sy + Math.sin(ang) * len * 0.9;
+      g.beginPath();
+      g.moveTo(sx, sy);
+      g.quadraticCurveTo((sx + ex) / 2, sy - side * bend * 60 + Math.sin(ang) * 80, ex, ey);
+      g.stroke();
+    }
+  };
+  // 光のにじみ → 色の線 → 白い芯
+  g.shadowColor = colors[1]; g.shadowBlur = 45;
+  g.strokeStyle = grad; g.lineWidth = size * 0.11;
+  g.strokeText(text, x, y); drawSpikes();
+  g.shadowBlur = 18;
+  g.lineWidth = size * 0.06; g.strokeText(text, x, y); drawSpikes();
+  g.shadowBlur = 0;
+  g.strokeStyle = "rgba(255,255,255,0.95)"; g.lineWidth = size * 0.018;
+  g.strokeText(text, x, y);
+  g.lineWidth = 3; drawSpikes();
+  // 十字のきらめき
+  const star = (sx, sy, r) => {
+    g.fillStyle = "#fff"; g.shadowColor = colors[0]; g.shadowBlur = 20;
+    g.beginPath();
+    g.moveTo(sx, sy - r); g.lineTo(sx + r * 0.12, sy - r * 0.12); g.lineTo(sx + r, sy);
+    g.lineTo(sx + r * 0.12, sy + r * 0.12); g.lineTo(sx, sy + r); g.lineTo(sx - r * 0.12, sy + r * 0.12);
+    g.lineTo(sx - r, sy); g.lineTo(sx - r * 0.12, sy - r * 0.12); g.closePath(); g.fill();
+  };
+  star(x, y - size * 0.95, 70);
+  star(x - W * 0.3, y + size * 0.5, 34);
+  star(x + W * 0.3, y + size * 0.5, 34);
+  return shape.c;
+}
+
+// やわらかい煙
+const SMOKE = (() => {
+  const c = makeCanvas(512, 512);
+  const g = c.getContext("2d");
+  const rnd = makeRandom(11);
+  for (let i = 0; i < 26; i++) {
+    const x = 256 + (rnd() - 0.5) * 260, y = 256 + (rnd() - 0.5) * 160, r = 60 + rnd() * 110;
+    const gr = g.createRadialGradient(x, y, 0, x, y, r);
+    gr.addColorStop(0, "rgba(220,245,255,0.16)"); gr.addColorStop(1, "rgba(220,245,255,0)");
+    g.fillStyle = gr; g.fillRect(0, 0, 512, 512);
+  }
+  return c;
+})();
+
+// ハート
+function heartPath(g, x, y, s) {
+  g.beginPath();
+  g.moveTo(x, y + s * 0.35);
+  g.bezierCurveTo(x - s, y - s * 0.3, x - s * 0.45, y - s * 0.95, x, y - s * 0.45);
+  g.bezierCurveTo(x + s * 0.45, y - s * 0.95, x + s, y - s * 0.3, x, y + s * 0.35);
+  g.closePath();
+}
+
+function sparkle(x, y, r, alpha) {
+  if (alpha <= 0.02) return;
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  ctx.fillStyle = `rgba(255,255,255,${alpha})`;
+  ctx.beginPath();
+  ctx.moveTo(x, y - r); ctx.lineTo(x + r * 0.14, y - r * 0.14); ctx.lineTo(x + r, y);
+  ctx.lineTo(x + r * 0.14, y + r * 0.14); ctx.lineTo(x, y + r); ctx.lineTo(x - r * 0.14, y + r * 0.14);
+  ctx.lineTo(x - r, y); ctx.lineTo(x - r * 0.14, y - r * 0.14); ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+const random = makeRandom(20261109);
+const SPARKS = Array.from({ length: 140 }, () => ({
+  a: random() * Math.PI * 2, v: 200 + random() * 900, s: 1 + random() * 3, hue: random() * 360, d: random() * 0.15,
+}));
+const DUST = Array.from({ length: 90 }, () => ({
+  x: random() * DESIGN_W, y: random() * DESIGN_H, v: 20 + random() * 60, r: 6 + random() * 18, ph: random() * 6.28, sp: 2 + random() * 4,
+}));
+const HEARTS = Array.from({ length: 22 }, () => ({
+  x: random() * DESIGN_W, y: random() * DESIGN_H, s: 30 + random() * 70, v: 30 + random() * 70, ph: random() * 6.28,
+}));
+const RAYS = Array.from({ length: 64 }, () => ({ a: random() * Math.PI * 2, w: 0.01 + random() * 0.04, l: 0.4 + random() * 0.6 }));
+
+let assets = null;
+let assetsKey = "";
+
+function buildAssets(s) {
+  const key = [s.text, s.tame, s.logo].join("|");
+  if (key === assetsKey) return;
+  assetsKey = key;
+  const tameChars = Array.from(s.tame.replace(/\s/g, "")).slice(0, 4);
+  const hitChars = Array.from(s.text.replace(/[\s／]/g, "")).slice(0, 8);
+  const crystal = tameChars.map(ch => crystalChar(ch, 760));
+  // 背景用に「推せ」を並べ、ぼかしたものを作る
+  const unit = 620;
+  const word = makeCanvas(unit * tameChars.length + 260, unit * 1.4);
+  const wg = word.getContext("2d");
+  crystal.forEach((c, i) => {
+    const sc = unit / 760;
+    wg.drawImage(c, 130 + i * unit + unit / 2 - c.width * sc / 2, word.height / 2 - c.height * sc / 2, c.width * sc, c.height * sc);
+  });
+  const blurred = makeCanvas(word.width, word.height);
+  const bg = blurred.getContext("2d");
+  bg.filter = "blur(5px)";
+  bg.drawImage(word, 0, 0);
+  assets = {
+    crystal, word, blurred,
+    rainbow: hitChars.map(ch => rainbowChar(ch, 620)),
+    gold: hitChars.map(ch => goldChar(ch, 330)),
+    hitChars,
+    logoCool: neonLogo(s.logo, false),
+    logoWarm: neonLogo(s.logo, true),
+  };
+}
+
+// ---------- 場面 ----------
+
+// 1. 虹色の光がパッと出て、十字の光に縮む
+function sceneBurst(t) {
+  cover("#000");
+  const k = 1 - progress(t, 0, T.flareEnd);
+  if (t < T.burstEnd + 0.15) {
+    const a = 1 - progress(t, T.burstEnd - 0.05, T.burstEnd + 0.15);
+    ctx.save();
+    ctx.globalAlpha = a;
+    const cg = ctx.createConicGradient(t * 2, 960, 540);
+    for (let i = 0; i <= 12; i++) cg.addColorStop(i / 12, `hsl(${i * 30},100%,55%)`);
+    ctx.fillStyle = cg; ctx.fillRect(0, 0, DESIGN_W, DESIGN_H);
+    const core = ctx.createRadialGradient(960, 540, 0, 960, 540, 760 * (1 - t));
+    core.addColorStop(0, "rgba(255,255,255,1)"); core.addColorStop(0.35, "rgba(255,255,255,0.8)"); core.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = core; ctx.fillRect(0, 0, DESIGN_W, DESIGN_H);
+    ctx.restore();
+  }
+  // 十字の光
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  const hw = DESIGN_W * (0.5 + 0.5 * k), lineH = 3 + 26 * k * k;
+  const hg = ctx.createLinearGradient(960 - hw, 0, 960 + hw, 0);
+  ["rgba(255,40,40,0)", "#ffcc00", "#33ff88", "#ffffff", "#33aaff", "#cc44ff", "rgba(255,40,200,0)"].forEach((c, i, a) => hg.addColorStop(i / (a.length - 1), c));
+  ctx.globalAlpha = k;
+  ctx.fillStyle = hg; ctx.fillRect(960 - hw, 540 - lineH / 2, hw * 2, lineH);
+  const vg = ctx.createLinearGradient(0, 0, 0, DESIGN_H);
+  vg.addColorStop(0, "rgba(120,160,255,0)"); vg.addColorStop(0.5, "#ffffff"); vg.addColorStop(1, "rgba(255,80,200,0)");
+  ctx.fillStyle = vg; ctx.fillRect(960 - lineH / 3, 540 - 540 * k, lineH / 1.5, 1080 * k);
+  const glow = ctx.createRadialGradient(960, 540, 0, 960, 540, 200);
+  glow.addColorStop(0, "rgba(255,255,255,1)"); glow.addColorStop(1, "rgba(150,120,255,0)");
+  ctx.fillStyle = glow; ctx.fillRect(760, 340, 400, 400);
+  ctx.restore();
+  // 飛び散る火花
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  for (const p of SPARKS) {
+    const life = t - p.d;
+    if (life < 0) continue;
+    const r = p.v * Math.pow(life, 0.6) * 0.8;
+    const a = clamp(1 - life / 1.1);
+    if (a <= 0) continue;
+    ctx.fillStyle = `hsla(${p.hue},100%,75%,${a})`;
+    ctx.fillRect(960 + Math.cos(p.a) * r, 540 + Math.sin(p.a) * r * 0.35, p.s, p.s);
+  }
+  ctx.restore();
+}
+
+// 氷の場面の背景（紺のグラデーション＋煙＋光）
+function iceBackground(t, bright = 0) {
+  const g = ctx.createLinearGradient(0, 0, 0, DESIGN_H);
+  g.addColorStop(0, "#010614"); g.addColorStop(0.6, "#06204c"); g.addColorStop(1, "#0d3b7a");
+  ctx.fillStyle = g; ctx.fillRect(-200, -200, DESIGN_W + 400, DESIGN_H + 400);
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  const leak = ctx.createRadialGradient(1500, 820, 0, 1500, 820, 700);
+  leak.addColorStop(0, `rgba(120,220,255,${0.45 + bright})`); leak.addColorStop(1, "rgba(0,60,160,0)");
+  ctx.fillStyle = leak; ctx.fillRect(0, 0, DESIGN_W, DESIGN_H);
+  for (let i = 0; i < 7; i++) {
+    const x = (i * 330 + t * 90) % (DESIGN_W + 600) - 300;
+    ctx.globalAlpha = 0.9;
+    ctx.drawImage(SMOKE, x, 700 + Math.sin(i * 2 + t) * 60, 760, 560);
+  }
+  ctx.restore();
+}
+
+// 2. 氷の文字の間をカメラが飛ぶ
+function sceneCrystalPass(t) {
+  const c = assets.crystal;
+  iceBackground(t);
+  if (c.length === 0) return;
+  const first = c[0], second = c[Math.min(1, c.length - 1)];
+  if (t < T.pass2) {
+    const k = progress(t, T.pass1, T.pass2);
+    const sc = lerp(3.6, 2.1, easeOut(k));
+    ctx.save();
+    ctx.translate(lerp(1300, 820, k), lerp(700, 560, k));
+    ctx.transform(1, lerp(-0.22, -0.08, k), lerp(0.25, 0.05, k), 1, 0, 0);
+    ctx.scale(sc, sc);
+    ctx.drawImage(first, -first.width / 2, -first.height / 2);
+    ctx.restore();
+  } else if (t < T.both) {
+    const k = progress(t, T.pass2, T.both);
+    const sc = lerp(3.0, 1.7, easeOut(k));
+    ctx.save();
+    ctx.translate(lerp(700, 1080, k), lerp(420, 560, k));
+    ctx.transform(1, lerp(0.2, 0.06, k), lerp(-0.2, -0.04, k), 1, 0, 0);
+    ctx.scale(sc, sc);
+    ctx.drawImage(second, -second.width / 2, -second.height / 2);
+    ctx.restore();
+  } else {
+    const k = progress(t, T.both, T.burst2);
+    drawCentered(assets.word, 960, 560, lerp(1.25, 1.05, easeOut(k)) * DESIGN_W / assets.word.width);
+  }
+  // 横切る光
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  const fy = 380 + Math.sin(t * 5) * 80;
+  const flare = ctx.createLinearGradient(0, fy, DESIGN_W, fy);
+  flare.addColorStop(0, "rgba(80,180,255,0.8)"); flare.addColorStop(0.3, "rgba(80,180,255,0)");
+  ctx.fillStyle = flare; ctx.fillRect(0, fy - 6, DESIGN_W, 12);
+  ctx.restore();
+  // 切り替わりの白い光
+  const flick = Math.max(1 - Math.abs(t - T.pass2) / 0.07, 1 - Math.abs(t - T.both) / 0.07, 0);
+  if (flick > 0) cover(`rgba(220,245,255,${flick})`);
+}
+
+// 白い爆発
+function whiteBurst(t, at, len) {
+  const k = progress(t, at - 0.06, at + 0.04);
+  const out = 1 - progress(t, at + 0.06, at + len);
+  const a = Math.min(k, out);
+  if (a <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = a;
+  const g = ctx.createRadialGradient(960, 540, 0, 960, 540, 1100);
+  g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "rgba(230,250,255,0.95)"); g.addColorStop(1, "rgba(150,220,255,0.85)");
+  ctx.fillStyle = g; ctx.fillRect(-100, -100, DESIGN_W + 200, DESIGN_H + 200);
+  ctx.restore();
+}
+
+// PUSH ボタン（白い大きなボタン）
+function drawPushButton(t, x, y, scale, pressed, broken) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(scale, scale);
+  const rx = 300, ry = 110, h = 70;
+  // 影と光
+  const halo = ctx.createRadialGradient(0, 30, 50, 0, 30, 460);
+  halo.addColorStop(0, broken ? "rgba(0,0,0,0)" : "rgba(170,230,255,0.55)"); halo.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = halo; ctx.fillRect(-500, -400, 1000, 800);
+  // 台座
+  const base = ctx.createLinearGradient(-rx, 0, rx, 0);
+  base.addColorStop(0, "#9aa3b2"); base.addColorStop(0.5, "#f4f7fb"); base.addColorStop(1, "#8b94a4");
+  ctx.fillStyle = base;
+  ctx.beginPath();
+  ctx.ellipse(0, h, rx + 20, ry + 8, 0, 0, Math.PI);
+  ctx.lineTo(-rx - 20, 0);
+  ctx.ellipse(0, 0, rx + 20, ry + 8, 0, Math.PI, 0, true);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#c9d0dc";
+  ctx.beginPath(); ctx.ellipse(0, 0, rx + 20, ry + 8, 0, 0, Math.PI * 2); ctx.fill();
+  // 頭
+  const top = -40 + pressed * 34;
+  const side = ctx.createLinearGradient(0, top, 0, top + 60);
+  side.addColorStop(0, "#eef2f8"); side.addColorStop(1, "#aab3c2");
+  ctx.fillStyle = side;
+  ctx.beginPath();
+  ctx.ellipse(0, top + 46, rx - 10, ry - 6, 0, 0, Math.PI);
+  ctx.lineTo(-rx + 10, top);
+  ctx.ellipse(0, top, rx - 10, ry - 6, 0, Math.PI, 0, true);
+  ctx.closePath(); ctx.fill();
+  const dome = ctx.createRadialGradient(-90, top - 50, 10, 0, top, rx);
+  dome.addColorStop(0, "#ffffff"); dome.addColorStop(0.7, "#f1f4f9"); dome.addColorStop(1, "#c3cbd8");
+  ctx.fillStyle = dome;
+  ctx.beginPath(); ctx.ellipse(0, top, rx - 10, ry - 6, 0, 0, Math.PI * 2); ctx.fill();
+  // 文字
+  ctx.save();
+  ctx.translate(0, top + 6);
+  ctx.scale(1, 0.62);
+  ctx.font = `150px ${DELA}`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 22; ctx.strokeText("PUSH", 0, 0);
+  ctx.strokeStyle = "#3a404c"; ctx.lineWidth = 9; ctx.strokeText("PUSH", 0, 0);
+  const tg = ctx.createLinearGradient(0, -60, 0, 60);
+  tg.addColorStop(0, "#d9dee6"); tg.addColorStop(1, "#6f7887");
+  ctx.fillStyle = tg; ctx.fillText("PUSH", 0, 0);
+  ctx.restore();
+  if (broken > 0) {
+    ctx.strokeStyle = "rgba(20,20,25,0.95)"; ctx.lineWidth = 8; ctx.lineJoin = "round";
+    const rnd = makeRandom(7);
+    for (let i = 0; i < 8; i++) {
+      let a = -Math.PI / 2 + (i - 3.5) * 0.4, px = 0, py = top;
+      ctx.beginPath(); ctx.moveTo(px, py);
+      const n = Math.max(1, Math.round(5 * broken));
+      for (let j = 0; j < n; j++) { a += (rnd() - 0.5) * 0.8; px += Math.cos(a) * 70; py += Math.sin(a) * 28; ctx.lineTo(px, py); }
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+// 3. 「推せ」を背景に、キャラと PUSH ボタン
+function scenePush(t) {
+  iceBackground(t, 0.1);
+  const w = assets.blurred;
+  const zoom = lerp(1.12, 1.0, easeOut(progress(t, T.push, T.press)));
+  drawCentered(w, 960, 480, zoom * DESIGN_W * 1.02 / w.width);
+  ctx.fillStyle = "rgba(10,40,90,0.28)"; ctx.fillRect(0, 0, DESIGN_W, DESIGN_H);
+  // 上から差す光
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  for (let i = 0; i < 6; i++) {
+    const x = 400 + i * 230 + Math.sin(t * 0.8 + i) * 40;
+    const g = ctx.createLinearGradient(x, 0, x + 160, DESIGN_H);
+    g.addColorStop(0, "rgba(160,230,255,0.22)"); g.addColorStop(1, "rgba(160,230,255,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + 70, 0); ctx.lineTo(x + 260, DESIGN_H); ctx.lineTo(x + 120, DESIGN_H); ctx.closePath(); ctx.fill();
+  }
+  ctx.drawImage(SMOKE, -200, 760, 1100, 500);
+  ctx.drawImage(SMOKE, 1000, 780, 1100, 500);
+  ctx.restore();
+  for (const d of DUST) {
+    const y = (d.y - (t - T.push) * d.v + DESIGN_H) % DESIGN_H;
+    sparkle(d.x, y, d.r * 0.6, 0.5 * Math.max(0, Math.sin(t * d.sp + d.ph)));
+  }
+  // キャラ（素材\キャラ.png があるときだけ）
+  const pop = easeOutBack(progress(t, T.push + 0.15, T.push + 0.45));
+  if (images.chara) {
+    const img = images.chara;
+    const target = 430 / Math.max(img.width, img.height);
+    const bob = Math.sin((t - T.push) * 3) * 12;
+    drawCentered(img, 960, 400 + bob, target * pop, 1, Math.sin((t - T.push) * 2.2) * 0.06);
+  }
+  // ボタン
+  const appear = easeOutBack(progress(t, T.push, T.push + 0.3));
+  const pressed = t > T.press ? Math.sin(clamp((t - T.press) / 0.2) * Math.PI) : 0;
+  const breath = 1 + Math.sin(t * 9) * 0.012;
+  drawPushButton(t, 960, 870, 1.1 * appear * breath, pressed, 0);
+  if (t > T.press) whiteBurstSmall(t);
+}
+
+function whiteBurstSmall(t) {
+  const k = progress(t, T.press, T.logo);
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  ctx.strokeStyle = `rgba(200,240,255,${1 - k})`;
+  ctx.lineWidth = 30 * (1 - k) + 2;
+  ctx.beginPath(); ctx.ellipse(960, 880, 260 + k * 900, 100 + k * 360, 0, 0, Math.PI * 2); ctx.stroke();
+  ctx.restore();
+}
+
+// 4. ネオンのロゴ（ノイズでちらつく）
+function sceneLogo(t) {
+  const k = progress(t, T.logo, T.chars);
+  const bg = ctx.createRadialGradient(960, 540, 0, 960, 540, 1100);
+  bg.addColorStop(0, "#1a2a9a"); bg.addColorStop(1, "#05052a");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, DESIGN_W, DESIGN_H);
+  // 中心から走る線
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  for (const r of RAYS) {
+    const len = 1300 * r.l;
+    ctx.strokeStyle = `hsla(${(r.a * 57 + t * 200) % 360},90%,60%,0.35)`;
+    ctx.lineWidth = 2;
+    const inner = 200 + ((t * 900 * r.l) % 400);
+    ctx.beginPath();
+    ctx.moveTo(960 + Math.cos(r.a) * inner, 540 + Math.sin(r.a) * inner * 0.6);
+    ctx.lineTo(960 + Math.cos(r.a) * (inner + len), 540 + Math.sin(r.a) * (inner + len) * 0.6);
+    ctx.stroke();
+  }
+  ctx.restore();
+  const warmMix = progress(t, T.logo + 0.6, T.logo + 0.75);
+  const glitch = Math.max(1 - progress(t, T.logo, T.logo + 0.3), progress(t, T.chars - 0.35, T.chars));
+  const rnd = makeRandom(Math.floor(t * 30));
+  const logo = warmMix > 0.5 ? assets.logoWarm : assets.logoCool;
+  const scale = Math.min(1.25, DESIGN_W * 0.95 / logo.width) * lerp(0.96, 1.04, k);
+  const flicker = glitch > 0 && rnd() < glitch * 0.4 ? 0.3 : 1;
+  // 色ずれ（赤と青を左右にずらす）
+  const shift = 6 + glitch * 40 * rnd();
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  drawCentered(logo, 960 - shift, 540, scale, 0.45 * flicker);
+  drawCentered(logo, 960 + shift, 540, scale, 0.45 * flicker);
+  ctx.restore();
+  drawCentered(logo, 960, 540, scale, flicker);
+  // 横にずれる帯
+  if (glitch > 0.05) {
+    for (let i = 0; i < 6; i++) {
+      const y = rnd() * DESIGN_H, h = 10 + rnd() * 60, dx = (rnd() - 0.5) * 160 * glitch;
+      ctx.drawImage(canvas, 0, y * canvas.height / DESIGN_H, canvas.width, h * canvas.height / DESIGN_H, dx, y, DESIGN_W, h);
+    }
+  }
+  // 走査線
+  ctx.fillStyle = "rgba(0,0,0,0.18)";
+  for (let y = 0; y < DESIGN_H; y += 4) ctx.fillRect(0, y, DESIGN_W, 1.5);
+}
+
+// 5. 当たりの文字が1文字ずつ飛んでくる
+function sceneChars(t) {
+  const chars = assets.rainbow;
+  const n = Math.max(1, chars.length);
+  const beat = (T.flash - T.chars) / n;
+  const i = Math.min(n - 1, Math.floor((t - T.chars) / beat));
+  const u = (t - T.chars - i * beat) / beat;
+  // 青と白の集中線
+  const bg = ctx.createRadialGradient(960, 540, 0, 960, 540, 1200);
+  bg.addColorStop(0, "#ffffff"); bg.addColorStop(0.3, "#bfe8ff"); bg.addColorStop(1, "#3b6bff");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, DESIGN_W, DESIGN_H);
+  const rnd = makeRandom(i * 97 + 3);
+  ctx.save();
+  ctx.translate(960, 540);
+  for (let r = 0; r < 120; r++) {
+    const a = rnd() * Math.PI * 2 + t * 0.4, w = 0.004 + rnd() * 0.02, l0 = 120 + rnd() * 260;
+    ctx.fillStyle = r % 3 === 0 ? "rgba(255,255,255,0.9)" : `hsla(${200 + rnd() * 40},100%,${55 + rnd() * 25}%,0.8)`;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * l0, Math.sin(a) * l0);
+    ctx.lineTo(Math.cos(a - w) * 1500, Math.sin(a - w) * 1500);
+    ctx.lineTo(Math.cos(a + w) * 1500, Math.sin(a + w) * 1500);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  if (chars.length === 0) return;
+  const img = chars[i];
+  const arrive = easeOut(clamp(u / 0.2));
+  const leave = easeIn(progress(u, 0.65, 1));
+  const scale = lerp(0.35, 1.0, arrive) * (1 + 0.08 * u) * (1 + leave * 2.5);
+  const size = 760 / img.height;
+  // 飛び去るときの残像（ズームぼかし）
+  const trails = leave > 0 ? 7 : u < 0.2 ? 5 : 0;
+  for (let j = trails; j > 0; j--) {
+    drawCentered(img, 960, 540, size * scale * (1 + j * 0.07 * (leave > 0 ? 1 + leave * 3 : 1)), 0.12 * (1 - leave));
+  }
+  drawCentered(img, 960, 540, size * scale, 1 - leave * 0.6);
+}
+
+// 6. 当たり画面
+function layoutGold(n, hasArt) {
+  // 文字の並べ方：4文字なら2×2、それ以外は横1列（多ければ2段）
+  const areaX = hasArt ? 600 : 960, areaW = hasArt ? 1050 : 1700;
+  let rows = n === 4 ? 2 : n > 4 ? 2 : 1;
+  const perRow = Math.ceil(n / rows);
+  const cell = Math.min(areaW / perRow, (rows === 1 ? 640 : 820) / rows);
+  const spots = [];
+  for (let k = 0; k < n; k++) {
+    const r = Math.floor(k / perRow), c = k % perRow;
+    const inRow = Math.min(perRow, n - r * perRow);
+    spots.push({
+      x: areaX + (c - (inRow - 1) / 2) * cell,
+      y: 440 + (r - (rows - 1) / 2) * cell * 0.98 + (c % 2) * cell * 0.06,
+      cell,
+    });
+  }
+  return spots;
+}
+
+function sceneFinal(t, s, start = T.final, background = null) {
+  const local = t - start;
+  if (background) background(local);
+  else finalBackground(local);
+  finalForeground(local, s);
+}
+
+function finalBackground(local) {
+  // 背景：青から紫、光の筋
+  const bg = ctx.createLinearGradient(0, 0, DESIGN_W, DESIGN_H);
+  bg.addColorStop(0, "#5ec8ff"); bg.addColorStop(0.5, "#6d7bff"); bg.addColorStop(1, "#d65cff");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, DESIGN_W, DESIGN_H);
+  ctx.save();
+  ctx.translate(700, 450);
+  ctx.globalCompositeOperation = "lighter";
+  for (let i = 0; i < 36; i++) {
+    const a = i * Math.PI / 18 + local * 0.25;
+    ctx.fillStyle = i % 2 ? "rgba(255,255,255,0.13)" : "rgba(255,240,180,0.08)";
+    ctx.beginPath(); ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(a) * 2400, Math.sin(a) * 2400);
+    ctx.lineTo(Math.cos(a + 0.06) * 2400, Math.sin(a + 0.06) * 2400);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  // 浮かぶハート
+  ctx.save();
+  for (const h of HEARTS) {
+    const y = ((h.y - local * h.v) % (DESIGN_H + 200) + DESIGN_H + 200) % (DESIGN_H + 200) - 100;
+    ctx.shadowColor = "rgba(255,120,220,0.9)"; ctx.shadowBlur = 25;
+    ctx.strokeStyle = "rgba(255,255,255,0.85)"; ctx.lineWidth = 5;
+    ctx.fillStyle = "rgba(255,140,230,0.35)";
+    heartPath(ctx, h.x + Math.sin(local * 2 + h.ph) * 20, y, h.s);
+    ctx.fill(); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function finalForeground(local, s) {
+  // 右の絵（素材\当たり絵.png があるときだけ）
+  const hasArt = !!images.art;
+  if (hasArt) {
+    const img = images.art;
+    const sc = 1080 / img.height * 1.05;
+    const slide = easeOut(progress(local, 0, 0.3));
+    ctx.drawImage(img, lerp(DESIGN_W, DESIGN_W - img.width * sc + 40, slide), -20, img.width * sc, img.height * sc);
+  }
+  // 金ぶちの虹色文字
+  const spots = layoutGold(assets.gold.length, hasArt);
+  const band = ((local * 1.1) % 1.6) * 2600 - 400;
+  assets.gold.forEach((g, k) => {
+    const sp = spots[k];
+    const enter = easeOutBack(progress(local, k * 0.06, k * 0.06 + 0.25));
+    const sc = sp.cell * 1.0 / (g.image.height * 0.72) * lerp(2.2, 1, enter) * (1 + 0.02 * Math.sin(local * 6 + k));
+    drawCentered(g.image, sp.x, sp.y, sc, clamp(enter * 3));
+    // 斜めに走る光の帯（文字の中だけ）
+    const tmp = makeCanvas(g.mask.width, g.mask.height);
+    const tg = tmp.getContext("2d");
+    tg.drawImage(g.mask, 0, 0);
+    tg.globalCompositeOperation = "source-in";
+    const bx = band - (sp.x - g.image.width * sc / 2);
+    const shine = tg.createLinearGradient((bx - 120) / sc, 0, (bx + 120) / sc, tmp.height * 0.5);
+    shine.addColorStop(0, "rgba(255,255,255,0)"); shine.addColorStop(0.5, "rgba(255,255,255,0.85)"); shine.addColorStop(1, "rgba(255,255,255,0)");
+    tg.fillStyle = shine; tg.fillRect(0, 0, tmp.width, tmp.height);
+    ctx.save(); ctx.globalCompositeOperation = "lighter";
+    drawCentered(tmp, sp.x, sp.y, sc, 0.8 * clamp(enter * 3));
+    ctx.restore();
+  });
+  // 赤い帯「ありがとうございます」
+  ctx.save();
+  ctx.translate(960, 965);
+  ctx.rotate(-0.07);
+  const slideIn = easeOut(progress(local, 0.15, 0.45));
+  ctx.translate(lerp(-2400, 0, slideIn), 0);
+  const rb = ctx.createLinearGradient(0, -70, 0, 70);
+  rb.addColorStop(0, "#ff5a7a"); rb.addColorStop(0.5, "#e8002d"); rb.addColorStop(1, "#9a0020");
+  ctx.fillStyle = "#ffffff"; ctx.fillRect(-1400, -80, 2800, 160);
+  ctx.fillStyle = rb; ctx.fillRect(-1400, -68, 2800, 136);
+  ctx.font = `76px ${DELA}`;
+  ctx.textBaseline = "middle";
+  const unit = ctx.measureText(s.banner + "　　").width;
+  const offset = -((local * 260) % unit);
+  ctx.lineJoin = "round";
+  for (let x = -1400 + offset; x < 1400; x += unit) {
+    ctx.strokeStyle = "#7a0016"; ctx.lineWidth = 10; ctx.strokeText(s.banner, x, 4);
+    ctx.fillStyle = "#ffffff"; ctx.fillText(s.banner, x, 4);
+  }
+  ctx.restore();
+  // きらめき
+  for (const d of DUST.slice(0, 40)) sparkle(d.x, d.y, d.r * 1.4, Math.max(0, Math.sin(local * d.sp + d.ph)));
+}
+
+// ---------- 当たり・はずれ ----------
+
+function drawHit(t, s) {
+  if (t < T.pass1) sceneBurst(t);
+  else if (t < T.push) { sceneCrystalPass(t); whiteBurst(t, T.burst2, 0.2); }
+  else if (t < T.logo) scenePush(t);
+  else if (t < T.chars) sceneLogo(t);
+  else if (t < T.final) { sceneChars(t); whiteBurst(t, T.flash, 0.2); }
+  else sceneFinal(t, s);
+  // 終わりは白くなる
+  const w = progress(t, T.whiteOut, T.whiteOut + 0.35);
+  if (w > 0) cover(`rgba(255,255,255,${w})`);
+}
+
+// 素材版：配信の上にヒビが入っていき、割れて虹の大当り
+function glassBuild(t) {
+  cover(`rgba(0,0,0,${0.7 * easeOut(progress(t, 0, 0.3))})`);
+  if (t >= G.glass) drawClip("glass");
+}
+
+function drawHitSozai(t, s) {
+  if (t < G.shatter) glassBuild(t);
+  else if (t < G.rainbow) { drawClip("cutin"); drawClip("glass"); }
+  else sceneFinal(t, s, G.rainbow, () => { drawClip("rainbow"); cover("rgba(0,0,0,0.18)"); });
+  whiteBurst(t, G.shatter, 0.3);
+  const end = durationOf(s);
+  const w = progress(t, end - 0.6, end - 0.25);
+  if (w > 0) cover(`rgba(255,255,255,${w})`);
+}
+
+function drawHitGift(t) {
+  drawClip("gift");
+}
+
+// 先バレ → 暗転 → 依頼品：「ポキューン！」と同時に、上下から黒い幕がバンと閉じて画面が真っ暗に。
+// 閉じた所に光の線が走り、暗いまま少しためてから、白い光で依頼品（大客襲来）が始まる
+function drawHitCombo(t) {
+  const at = G.senbare;
+  if (t >= at) drawClip("giftLate");
+  const close = progress(t, 0, 0.09);                 // 幕が閉じる
+  const open = progress(t, at + 0.08, at + 0.25);     // 白い光の中で暗さが消える
+  if (close > 0 && open < 1) {
+    ctx.save();
+    ctx.globalAlpha = 1 - open;
+    ctx.fillStyle = "#000";
+    const h = (DESIGN_H / 2 + 20) * close;
+    ctx.fillRect(-100, -100, DESIGN_W + 200, h + 100);
+    ctx.fillRect(-100, DESIGN_H - h, DESIGN_W + 200, h + 100);
+    // 閉じた瞬間、真ん中に白い光の線が走って消える
+    const line = Math.min(progress(t, 0.07, 0.1), 1 - progress(t, 0.12, 0.45));
+    if (line > 0) {
+      const w = DESIGN_W * (0.4 + 0.6 * progress(t, 0.07, 0.25));
+      const g = ctx.createLinearGradient(960 - w / 2, 0, 960 + w / 2, 0);
+      g.addColorStop(0, "rgba(255,255,255,0)"); g.addColorStop(0.5, "#ffffff"); g.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.globalAlpha = (1 - open) * line;
+      ctx.fillStyle = g;
+      ctx.fillRect(960 - w / 2, 540 - 5 * line, w, 10 * line);
+    }
+    ctx.restore();
+  }
+  whiteBurst(t, at, 0.3);
+}
+
+// はずれ：割れる寸前に、ブラウン管が「プツッ」と消える
+function drawMiss(t, s) {
+  if (t < G.crt) { glassBuild(t); return; }
+  cover("#000");
+  const squash = easeIn(progress(t, G.crt, G.crt + 0.09));
+  const narrow = easeIn(progress(t, G.crt + 0.09, G.crt + 0.2));
+  const h = lerp(DESIGN_H, 5, squash), w = lerp(DESIGN_W, 6, narrow);
+  if (narrow < 1) {
+    drawClip("glass", 1, 960 - w / 2, 540 - h / 2, w, h);
+    ctx.fillStyle = `rgba(255,255,255,${0.35 + 0.65 * squash})`;
+    ctx.fillRect(960 - w / 2, 540 - h / 2, w, h);
+  }
+  // 消えたあとに残る光の点
+  const dot = 1 - progress(t, G.crt + 0.2, G.crt + 0.55);
+  if (narrow >= 1 && dot > 0) {
+    ctx.save();
+    ctx.shadowColor = "#bfe6ff"; ctx.shadowBlur = 30 * dot;
+    ctx.fillStyle = `rgba(255,255,255,${dot})`;
+    ctx.beginPath(); ctx.arc(960, 540, 7 * dot + 1, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+  if (t < G.text) return;
+  // 「ざんねん…」：灰色の画面に、文字がしょんぼり落ちてくる
+  const k = progress(t, G.text, G.text + 0.6);
+  cover(`rgba(28,28,32,${clamp(k * 3)})`);
+  ctx.save();
+  ctx.globalAlpha = clamp(k * 3) * 0.12;
+  ctx.fillStyle = "#ffffff";
+  for (let y = (t * 120) % 8; y < DESIGN_H; y += 8) ctx.fillRect(0, y, DESIGN_W, 2);
+  ctx.restore();
+  const drop = easeOutBack(k);
+  ctx.save();
+  ctx.translate(960, lerp(250, 540, drop));
+  ctx.rotate(lerp(-0.12, 0.05, drop) + Math.sin(t * 2.5) * 0.015);
+  ctx.font = `230px ${MARU}`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.lineJoin = "round";
+  ctx.globalAlpha = clamp(k * 4);
+  ctx.strokeStyle = "#0c0c10"; ctx.lineWidth = 26; ctx.strokeText(s.text, 0, 0);
+  const gray = ctx.createLinearGradient(0, -100, 0, 100);
+  gray.addColorStop(0, "#d6d6dc"); gray.addColorStop(1, "#7c7c86");
+  ctx.fillStyle = gray; ctx.fillText(s.text, 0, 0);
+  ctx.restore();
+}
+
+const DRAW_HIT = { original: drawHit, sozai: drawHitSozai, gift: drawHitGift, combo: drawHitCombo };
+
+const FADE_SECONDS = 0.25;
+
+function drawFrame(t, s) {
+  const W = canvas.width, H = canvas.height;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = 1;
+  ctx.clearRect(0, 0, W, H);
+  const duration = durationOf(s);
+  if (t < 0 || t >= duration || !assets) return;
+  const sc = Math.max(W / DESIGN_W, H / DESIGN_H);
+  ctx.setTransform(sc, 0, 0, sc, (W - DESIGN_W * sc) / 2, (H - DESIGN_H * sc) / 2);
+  if (s.result === "miss") drawMiss(t, s); else DRAW_HIT[s.style](t, s);
+  const fade = progress(t, duration - FADE_SECONDS, duration);
+  if (fade > 0) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.fillStyle = `rgba(0,0,0,${1 - fade})`;
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalCompositeOperation = "source-over";
+  }
+}
+
+// ---------- 再生 ----------
+
+let frameRequest = 0;
+
+function fitCanvas() {
+  canvas.width = window.innerWidth || DESIGN_W;
+  canvas.height = window.innerHeight || DESIGN_H;
+}
+
+function stop() {
+  for (const v of Object.values(clips)) v.pause();
+  cancelAnimationFrame(frameRequest);
+  frameRequest = 0;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+function play() {
+  stop();
+  fitCanvas();
+  const s = readSettings();
+  buildAssets(s);
+  const cued = cueClips(s);
+  const started = performance.now();
+  const step = now => {
+    const t = (now - started) / 1000;
+    runClips(cued, t);
+    drawFrame(t, s);
+    if (t < durationOf(s)) frameRequest = requestAnimationFrame(step);
+    else stop();
+  };
+  frameRequest = requestAnimationFrame(step);
+}
+
+window.addEventListener("obsSourceActiveChanged", e => {
+  if (e.detail && e.detail.active) play(); else stop();
+});
+window.addEventListener("resize", fitCanvas);
+
+const query = new URLSearchParams(location.search);
+Promise.all([document.fonts.load(`100px ${DELA}`), document.fonts.load(`100px ${MARU}`)])
+  .catch(() => {})
+  .then(() => new Promise(r => setTimeout(r, 300)))  // 絵の読み込みを少し待つ
+  .then(async () => {
+    fitCanvas();
+    // 重い準備は、OBS に読み込まれた時点で済ませておく
+    const s = readSettings();
+    buildAssets(s);
+    cueClips(s);  // 動画を先に読み込んでおく
+    if (query.has("t")) {
+      const t = parseFloat(query.get("t"));
+      await seekClips(s, t);
+      canvas.width = DESIGN_W; canvas.height = DESIGN_H;
+      drawFrame(t, s);
+      const out = document.createElement("pre");
+      out.id = "png";
+      out.textContent = canvas.toDataURL("image/png");
+      document.body.appendChild(out);
+      document.title = "ready";
+    } else if (query.has("autoplay")) {
+      play();
+    }
+  });
+</script>
+<script>
+// 外配信演出：iPhone 用に、透明つき webm を「上が色・下が透明度」の mp4 に差しかえる（素材をそろえる.ps1 が足した行）
+const STACK_FILES = { giftLate: "素材/動画/依頼品_後半_stack.mp4" };
+clip = function (name) {
+  if (!clips[name]) {
+    const v = document.createElement("video");
+    v.muted = true; v.playsInline = true; v.preload = "auto"; v.setAttribute("playsinline", "");
+    v.src = STACK_FILES[name] || CLIP_FILES[name];
+    v.stacked = !!STACK_FILES[name];
+    clips[name] = v;
+  }
+  return clips[name];
+};
+const unstack = (() => {
+  let gl = null, cv = null;
+  function setup() {
+    cv = document.createElement("canvas");
+    gl = cv.getContext("webgl", { premultipliedAlpha: false, preserveDrawingBuffer: true });
+    const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; };
+    const p = gl.createProgram();
+    gl.attachShader(p, sh(gl.VERTEX_SHADER, "attribute vec2 a; varying vec2 u; void main(){ u = vec2(a.x, 1.0 - a.y); gl_Position = vec4(a * 2.0 - 1.0, 0, 1); }"));
+    gl.attachShader(p, sh(gl.FRAGMENT_SHADER, "precision mediump float; uniform sampler2D t; varying vec2 u; void main(){ vec3 c = texture2D(t, vec2(u.x, u.y * 0.5)).rgb; float al = texture2D(t, vec2(u.x, 0.5 + u.y * 0.5)).r; gl_FragColor = vec4(c, al); }"));
+    gl.linkProgram(p); gl.useProgram(p);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 0,1, 1,1]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    for (const k of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, k, gl.LINEAR);
+    for (const k of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, k, gl.CLAMP_TO_EDGE);
+  }
+  return v => {
+    if (!gl) setup();
+    const w = v.videoWidth, h = v.videoHeight / 2;
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+    gl.viewport(0, 0, w, h);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, v);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    return cv;
+  };
+})();
+drawClip = function (name, alpha = 1, x = 0, y = 0, w = DESIGN_W, h = DESIGN_H) {
+  const v = clips[name];
+  if (!v || v.readyState < 2 || alpha <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(v.stacked ? unstack(v) : v, x, y, w, h);
+  ctx.restore();
+};
+</script><script>
+// 外配信演出：親ページ（index.html）からの合図で再生する（素材をそろえる.ps1 が足した行）
+addEventListener("message", e => {
+  const d = e.data;
+  if (!d || d.type !== "play") return;
+  if (d.redemption && typeof redemptions !== "undefined") redemptions.push(d.redemption);  // オレカ：引き換えた人とセリフ
+  if (typeof play === "function") play(d.text);
+  else if (typeof build === "function") { build(); scheduleClose(); }                     // 戦闘メニュー
+});
+</script>
+</body>
+</html>

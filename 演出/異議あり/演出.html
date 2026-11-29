@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>異議あり演出</title>
+<!--
+  「異議あり！」のカットイン。異議あり演出.lua が OBS のブラウザソースとして読み込み、
+  画面の一番上に重ねたとき（見えるようになったとき）に1回流す。
+  流れ（約3秒）：白く光る → 集中線と「異議あり！」の吹き出しが揺れながらドン
+               →（キャラの帯を出す設定なら）左からキャラの帯が滑り込む → そろって消えて元の画面に戻る
+  確認用：?autoplay で開くとすぐ流れる。?t=1.0 でその時刻のコマを PNG にして書き出す
+  設定（OBS の CSS か ?bubble= ?panel= ?image= ?place= で渡す）
+    --igi-bubble："大きさ% 横% 縦%"（吹き出しの大きさと、中心の位置。画面の左上が 0 0、右下が 100 100）
+    --igi-panel："1" ならキャラの帯を出す（初めは出さない）
+    --igi-image：キャラの絵（空なら 素材/キャラ.png）
+    --igi-place："大きさ% 横% 縦%"（絵の大きさと、ずらす量。右・下が＋）
+-->
+<style>
+html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+canvas { display: block; position: absolute; left: 0; top: 0; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+
+// 演出の長さ（秒）。異議あり演出.lua の DURATION と同じにする（テストで確かめている）
+const DURATION = 3.0;
+
+// 時間割（秒）
+const T = {
+  flash: 0.10,      // 白い光が消えるまで
+  pop: 0.12,        // 吹き出しがドンと大きさに落ち着くまで
+  shake: 0.65,      // 吹き出しの大きな揺れが収まるまで
+  panelIn: 0.16,    // キャラの帯が入り始める
+  panelLand: 0.38,  // キャラの帯が止まる
+  out: 2.55,        // 消え始める
+  gone: 2.90,       // 消え終わる（ここから先は何も出さない）
+};
+
+const DESIGN_W = 1920, DESIGN_H = 1080;
+const DEFAULT_IMAGE = "素材/キャラ.png";
+const BUBBLE_IMAGE = "素材/異議あり.png";
+
+// キャラの帯（左に出す斜めの板）。上の辺は PANEL_TOP まで、下の辺は PANEL_BOTTOM まで
+const PANEL_TOP = 1030, PANEL_BOTTOM = 840;
+// 絵を入れる枠（この枠を覆う大きさにする）と、その中心
+// （w を板より広くして、立ち絵の上半身が大きく出るようにしている）
+const PICTURE_BOX = { w: 1350, h: 1080, cx: 470, top: 10 };
+// 吹き出しの位置（画面に対する%）と、大きさ100%のときの高さ
+const BUBBLE = { x: 76, y: 50, h: 900 };
+// 集中線の中心
+const FOCUS = { x: 960, y: 540 };
+
+// ---------- 小さな道具 ----------
+
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const progress = (t, a, b) => clamp((t - a) / (b - a));
+const easeOut = p => 1 - Math.pow(1 - p, 3);
+const easeIn = p => p * p * p;
+// 少し行き過ぎてから戻る
+const easeOutBack = p => { const s = 1.6; p -= 1; return p * p * ((s + 1) * p + s) + 1; };
+
+// 決まった種から作る乱数（コマ書き出しでも同じ絵になるように）
+function random(seed) {
+  let x = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+// ---------- 設定 ----------
+
+function readSettings() {
+  const query = new URLSearchParams(location.search);
+  const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const unquote = s => s.replace(/^["']|["']$/g, "").replace(/\\(.)/g, "$1");
+  const pick = (q, v, fallback) => query.get(q) || unquote(css(v)) || fallback;
+  const place = pick("place", "--igi-place", "").split(/\s+/).map(Number);
+  const bub = pick("bubble", "--igi-bubble", "").split(/\s+/).map(Number);
+  return {
+    bubble: bub.length === 3 && bub.every(isFinite) && bub[0] > 0
+      ? { scale: bub[0] / 100, cx: bub[1] / 100 * DESIGN_W, cy: bub[2] / 100 * DESIGN_H }
+      : { scale: 1, cx: BUBBLE.x / 100 * DESIGN_W, cy: BUBBLE.y / 100 * DESIGN_H },
+    panel: pick("panel", "--igi-panel", "0") === "1",
+    image: pick("image", "--igi-image", DEFAULT_IMAGE),
+    place: place.length === 3 && place.every(isFinite) && place[0] > 0
+      ? { scale: place[0] / 100, dx: place[1] / 100 * DESIGN_W, dy: place[2] / 100 * DESIGN_H }
+      : { scale: 1, dx: 0, dy: 0 },
+  };
+}
+
+const IMAGE_TIMEOUT = 3000;  // 絵がこの時間（ミリ秒）で読めなければ、絵なしで先へ進む
+function loadImage(src) {
+  return new Promise(done => {
+    let finished = false;
+    const finish = img => { if (!finished) { finished = true; done(img); } };
+    const img = new Image();
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
+    setTimeout(() => finish(null), IMAGE_TIMEOUT);
+    img.src = src;
+  });
+}
+
+let settings = null;
+let picture = null;
+let bubble = null;
+let preparedKey = "";
+let preparing = null;
+
+// 絵を読み込む。同じ設定なら読み直さない
+function prepare(s) {
+  const key = s.image;
+  if (key === preparedKey && preparing) return preparing.then(() => { settings = s; });
+  preparedKey = key;
+  preparing = Promise.all([
+    loadImage(s.image).then(img => img || (s.image !== DEFAULT_IMAGE ? loadImage(DEFAULT_IMAGE) : null)),
+    bubble ? Promise.resolve(bubble) : loadImage(BUBBLE_IMAGE),
+  ]).then(([pic, bub]) => { picture = pic; bubble = bub; });
+  return preparing.then(() => { settings = s; });
+}
+
+// ---------- 描画 ----------
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+
+function fitCanvas(w, h) {
+  canvas.width = w || window.innerWidth || DESIGN_W;
+  canvas.height = h || window.innerHeight || DESIGN_H;
+}
+
+function clear() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+}
+
+// 集中線：外から中心へ向かう細いくさび。0.05秒ごとに並びを変えてチラつかせる
+function drawSpeedLines(t, alpha) {
+  const frame = Math.floor(t / 0.05);
+  const outer = 1500;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  const count = 110;
+  for (let i = 0; i < count; i++) {
+    const r = k => random(frame * 1000 + i * 7 + k);
+    const angle = (i + r(1) * 0.8) / count * Math.PI * 2;
+    const width = 0.004 + r(2) * 0.014;
+    // 内側の端（だ円）。真ん中は空けて、配信画面を見せる
+    const inner = 0.62 + r(3) * 0.35;
+    const ix = FOCUS.x + Math.cos(angle) * 760 * inner;
+    const iy = FOCUS.y + Math.sin(angle) * 430 * inner;
+    ctx.beginPath();
+    ctx.moveTo(ix, iy);
+    ctx.lineTo(FOCUS.x + Math.cos(angle - width) * outer, FOCUS.y + Math.sin(angle - width) * outer);
+    ctx.lineTo(FOCUS.x + Math.cos(angle + width) * outer, FOCUS.y + Math.sin(angle + width) * outer);
+    ctx.closePath();
+    ctx.fillStyle = i % 3 === 0 ? "#ffffff" : "#000000";
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function panelPath(x) {
+  ctx.beginPath();
+  ctx.moveTo(x - 40, -20);
+  ctx.lineTo(x + PANEL_TOP, -20);
+  ctx.lineTo(x + PANEL_BOTTOM, DESIGN_H + 20);
+  ctx.lineTo(x - 40, DESIGN_H + 20);
+  ctx.closePath();
+}
+
+// キャラの帯：斜めの青い板に絵を入れ、ふちを白と黒で囲む
+function drawPanel(t, s) {
+  let x = 0;
+  if (t < T.panelLand) x = -(PANEL_TOP + 80) * (1 - easeOutBack(progress(t, T.panelIn, T.panelLand)));
+  if (t >= T.out) x = -(PANEL_TOP + 80) * easeIn(progress(t, T.out, T.gone - 0.05));
+  if (x <= -(PANEL_TOP + 60)) return;
+  // 止まった瞬間に小さく揺らす
+  const landShake = (1 - progress(t, T.panelLand, T.panelLand + 0.2)) * (t >= T.panelLand ? 10 : 0);
+  const sy = landShake * Math.sin(t * 90);
+
+  ctx.save();
+  ctx.translate(0, sy);
+  panelPath(x);
+  const grad = ctx.createLinearGradient(x, 0, x + PANEL_TOP, DESIGN_H);
+  grad.addColorStop(0, "#0a1a4f");
+  grad.addColorStop(1, "#2457d6");
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  ctx.save();
+  ctx.clip();
+  // 板の中の斜めのしま
+  ctx.globalAlpha = 0.18;
+  ctx.fillStyle = "#ffffff";
+  for (let i = -6; i < 16; i++) {
+    const sx = x + i * 120 + (t * 160) % 120;
+    ctx.beginPath();
+    ctx.moveTo(sx, 0);
+    ctx.lineTo(sx + 40, 0);
+    ctx.lineTo(sx - 200, DESIGN_H);
+    ctx.lineTo(sx - 240, DESIGN_H);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (picture) {
+    // 枠を覆う大きさにして、上をそろえる（立ち絵なら上半身が大きく出る）
+    const scale = Math.max(PICTURE_BOX.w / picture.width, PICTURE_BOX.h / picture.height) * s.place.scale;
+    const w = picture.width * scale, h = picture.height * scale;
+    const drift = 30 * progress(t, T.panelLand, T.out);   // 止まっている間も少しずつ動かす
+    ctx.drawImage(picture, x + PICTURE_BOX.cx - w / 2 + s.place.dx + drift, PICTURE_BOX.top + s.place.dy, w, h);
+  }
+  ctx.restore();
+
+  // ふち（外側に黒、内側に白）
+  ctx.beginPath();
+  ctx.moveTo(x + PANEL_TOP, -20);
+  ctx.lineTo(x + PANEL_BOTTOM, DESIGN_H + 20);
+  ctx.lineWidth = 34;
+  ctx.strokeStyle = "#000000";
+  ctx.stroke();
+  ctx.lineWidth = 16;
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+  ctx.restore();
+}
+
+// 「異議あり！」の吹き出し：大きく出てドンと落ち着き、揺れる
+function drawBubble(t, s) {
+  if (!bubble || t >= T.gone) return;
+  const b = s.bubble;
+  let scale = 1.55 - 0.55 * easeOut(progress(t, 0, T.pop));
+  let alpha = 1;
+  if (t >= T.out) {
+    const p = progress(t, T.out, T.gone);
+    scale *= 1 + 0.25 * p;
+    alpha = 1 - easeIn(p);
+  }
+  const strong = 1 - progress(t, 0, T.shake);
+  const amp = (26 * strong * strong + 3) * b.scale;   // 大きな揺れのあとも小さく震え続ける
+  const step = Math.floor(t / 0.033);
+  const dx = (random(step * 3 + 1) - 0.5) * 2 * amp;
+  const dy = (random(step * 3 + 2) - 0.5) * 2 * amp;
+  const rot = (random(step * 3 + 3) - 0.5) * 0.06 * strong;
+  const h = BUBBLE.h * b.scale * scale, w = bubble.width / bubble.height * h;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(b.cx + dx, b.cy + dy);
+  ctx.rotate(rot);
+  ctx.drawImage(bubble, -w / 2, -h / 2, w, h);
+  ctx.restore();
+}
+
+function drawFrame(t, s) {
+  clear();
+  if (t < 0 || t >= T.gone || !s) return;
+  const k = Math.min(canvas.width / DESIGN_W, canvas.height / DESIGN_H);
+  ctx.setTransform(k, 0, 0, k, (canvas.width - DESIGN_W * k) / 2, (canvas.height - DESIGN_H * k) / 2);
+
+  const linesAlpha = t < T.out ? 1 : 1 - progress(t, T.out, T.gone - 0.1);
+  drawSpeedLines(t, linesAlpha);
+  if (s.panel) drawPanel(t, s);
+  drawBubble(t, s);
+
+  // 出だしの白い光
+  if (t < T.flash) {
+    ctx.globalAlpha = 0.85 * (1 - t / T.flash);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, DESIGN_W, DESIGN_H);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ---------- 再生 ----------
+
+let frameRequest = 0;
+let playToken = 0;
+
+function stop() {
+  playToken++;
+  cancelAnimationFrame(frameRequest);
+  clear();
+}
+
+async function play() {
+  stop();
+  fitCanvas();
+  const token = playToken;
+  // OBS は設定（CSS）をあとから足し、変えることもあるので、再生のたびに読み直す
+  await prepare(readSettings());
+  if (token !== playToken) return;
+  const s = settings;
+  const started = performance.now();
+  const step = now => {
+    if (token !== playToken) return;
+    const t = (now - started) / 1000;
+    drawFrame(t, s);
+    if (t < DURATION) frameRequest = requestAnimationFrame(step);
+    else clear();
+  };
+  frameRequest = requestAnimationFrame(step);
+}
+
+window.addEventListener("obsSourceActiveChanged", e => {
+  if (e.detail && e.detail.active) play(); else stop();
+});
+window.addEventListener("resize", () => fitCanvas());
+
+const query = new URLSearchParams(location.search);
+new Promise(r => setTimeout(r, 300))  // OBS が設定（CSS）を足すのを待つ
+  .then(async () => {
+    fitCanvas();
+    // 絵の読み込みは、OBS に読み込まれた時点で済ませておく
+    await prepare(readSettings());
+    if (query.has("t")) {
+      fitCanvas(DESIGN_W, DESIGN_H);
+      drawFrame(parseFloat(query.get("t")), settings);
+      const pre = document.createElement("pre");
+      pre.id = "png";
+      pre.textContent = canvas.toDataURL("image/png");
+      document.body.appendChild(pre);
+      document.title = "ready";
+    } else if (query.has("autoplay")) {
+      play();
+    }
+  });
+</script>
+<script>
+// 外配信演出：親ページ（index.html）からの合図で再生する（素材をそろえる.ps1 が足した行）
+addEventListener("message", e => {
+  const d = e.data;
+  if (!d || d.type !== "play") return;
+  if (d.redemption && typeof redemptions !== "undefined") redemptions.push(d.redemption);  // オレカ：引き換えた人とセリフ
+  if (typeof play === "function") play(d.text);
+  else if (typeof build === "function") { build(); scheduleClose(); }                     // 戦闘メニュー
+});
+</script>
+</body>
+</html>

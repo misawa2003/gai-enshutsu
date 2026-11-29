@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>なでなで（外配信版）</title>
+<!--
+  家の版：カメラの上で手がなでて、カメラの映像がむにっとつぶれる（6回、4.2秒、音なし）。
+  外配信版：カメラはつぶせないので、手のなでなでだけを出す。
+  アドレスで変えられるもの：
+    pos=横% 上% 高さ% … 手の真ん中の横位置・手の上端・手の高さ（画面に対する%、初期値 50 2 42）
+    loops=回数（初期値 6）
+-->
+<style>
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: rgba(0, 0, 0, 0); }
+#hand { position: absolute; transform: translateX(-50%); visibility: hidden; image-rendering: auto; }
+</style>
+</head>
+<body>
+<img id="hand" alt="">
+<script>
+"use strict";
+const q = new URLSearchParams(location.search);
+const pos = (q.get("pos") || "50 2 42").split(/\s+/).map(Number);
+const LOOPS = Number(q.get("loops") || 6), FRAME = 0.1, FRAMES = 7;
+const hand = document.getElementById("hand");
+hand.style.left = pos[0] + "%"; hand.style.top = pos[1] + "%"; hand.style.height = pos[2] + "%";
+// コマを先に読み込んでおく
+const frames = [];
+for (let i = 1; i <= FRAMES; i++) { const im = new Image(); im.src = `../なでなで/手_${i}.png`; frames.push(im); }
+let timer = 0;
+function stop() { clearInterval(timer); hand.style.visibility = "hidden"; }
+function play() {
+  stop();
+  let n = 0;
+  hand.src = frames[0].src; hand.style.visibility = "visible";
+  timer = setInterval(() => {
+    n++;
+    if (n >= FRAMES * LOOPS) return stop();
+    hand.src = frames[n % FRAMES].src;
+  }, FRAME * 1000);
+}
+addEventListener("message", e => { if (e.data && e.data.type === "play") play(); });
+if (q.has("autoplay")) play();
+</script>
+</body>
+</html>
